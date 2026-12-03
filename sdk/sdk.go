@@ -3,7 +3,7 @@ package sdk
 import (
 	"bytes"
 	"fmt"
-	"log"
+	"log/slog"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -145,7 +145,12 @@ csr.industry.business.category=%s`,
 	)
 
 	envFlag := s.envFlag()
-	log.Printf("SDK.GenerateCSR: envFlag=%q CommonName=%s OrgUnit=%s", envFlag, csrCfg.CommonName, csrCfg.OrgUnit)
+	slog.Debug("generating CSR via fatoora SDK",
+		"step", "sdk_generate_csr",
+		"env_flag", envFlag,
+		"common_name", csrCfg.CommonName,
+		"org_unit", csrCfg.OrgUnit,
+	)
 
 	// Build the docker command that:
 	// 1. Writes CSR config to a temp file
@@ -231,10 +236,13 @@ fatoora -generateHash -invoice /tmp/invoice.xml %s
 // SignInvoice signs an invoice XML using the SDK.
 func (s *SDK) SignInvoice(xmlContent string) (signedXML string, hash string, err error) {
 	envFlag := s.envFlag()
-	keyBody := stripPEMArmor(s.privateKey)
 	certBody := stripPEMArmor(s.certPEM)
-	log.Printf("SDK.SignInvoice: envFlag=%q xmlLen=%d key_body_len=%d cert_body_len=%d cert_first16=%q",
-		envFlag, len(xmlContent), len(keyBody), len(certBody), certBody[:min(16, len(certBody))])
+	slog.Debug("signing invoice via fatoora SDK",
+		"step", "sdk_sign_invoice",
+		"env_flag", envFlag,
+		"xml_len", len(xmlContent),
+		"cert_body_len", len(certBody),
+	)
 
 	script := fmt.Sprintf(`%s
 cat > /tmp/invoice.xml << 'XMLEOF'

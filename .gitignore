@@ -8,6 +8,7 @@ zatca-einvoicing-sdk-*/
 *.pdf
 *.log
 bin/
+vendor/
 todo/
 .vscode/
 .idea/

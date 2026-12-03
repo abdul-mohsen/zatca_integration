@@ -611,13 +611,49 @@ The `INSERT ... ON DUPLICATE KEY UPDATE` in the onboarding flow handles both ini
 
 ---
 
-## 12. Monitoring
+## 12. Monitoring & Observability
+
+### Structured JSON Logging (`log/slog`)
+
+The daemon emits structured JSON logs to `stdout` with standard correlation fields (`service`, `tenant_id`, `db_name`, `branch_id`, `bill_id`, `event_id`, `request_id`, `trace_id`, `span_id`, `user_id`, `duration_ms`, `step`, `status`). Secrets (OTPs, private keys, encryption keys, CSID secrets, DSN/NATS passwords, `Authorization` headers, and `METRICS_TOKEN`) are scrubbed before logging or span error recording. Set `LOG_LEVEL` (`debug`, `info`, `warn`, `error`; default `info`) to control verbosity.
+
+### OpenTelemetry Distributed Tracing
+
+Incoming NATS messages propagate W3C trace context (`traceparent`, `tracestate`, `baggage`) and correlation headers (`x-request-id`, `x-enduser-id`, `x-tenant-id`) using a case-preserving `nats.Header` carrier into consumer spans (`zatca.bill.process`, `zatca.branch.onboard`, `zatca.bill.reconcile`), child spans, and outbound ZATCA HTTP calls via `otelhttp`.
+
+| Environment Variable | Default | Description |
+|---|---|---|
+| `OTEL_SERVICE_NAME` | `zatca-daemon` | Service name reported in JSON logs and OTel resource attributes |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | *(unset)* | OTLP HTTP protobuf traces endpoint (takes precedence over `OTEL_EXPORTER_OTLP_ENDPOINT`) |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | *(unset)* | Base OTLP HTTP endpoint (`/v1/traces` appended automatically) |
+| `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` | `http/protobuf` | OTLP transport protocol |
+| `OTEL_EXPORTER_OTLP_HEADERS` | *(unset)* | Comma-separated OTLP exporter headers (never logged) |
+| `OTEL_RESOURCE_ATTRIBUTES` | *(unset)* | Comma-separated OTel resource attributes |
+| `OTEL_PROPAGATORS` | `tracecontext,baggage` | Propagators registered for NATS and HTTP context extraction/injection |
+| `OTEL_TRACES_SAMPLER` | `parentbased_always_on` | Trace sampler (`always_on`, `always_off`, `traceidratio`, `parentbased_*`) |
+| `OTEL_TRACES_SAMPLER_ARG` | *(unset)* | Ratio argument for ratio-based samplers |
+
+When neither `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` nor `OTEL_EXPORTER_OTLP_ENDPOINT` is set, the daemon uses a no-op `TracerProvider` while still registering the W3C propagator so incoming `traceparent` headers populate `trace_id` in structured logs.
+
+### Prometheus `/metrics`
+
+When `--nats-monitor` is enabled, the daemon exposes Prometheus metrics at `GET /metrics` alongside `/healthz`:
+
+- When `METRICS_TOKEN` is set, `GET /metrics` requires `Authorization: Bearer <METRICS_TOKEN>` (constant-time comparison).
+- When `METRICS_TOKEN` is unset, `GET /metrics` falls back to `MONITOR_PASS` HTTP Basic Auth (failing closed with `401` if neither is configured).
+- `/healthz` remains protected by `MONITOR_PASS` HTTP Basic Auth.
+
+Exported ZATCA metrics (bounded cardinality — per-tenant attribution lives on traces and JSON logs):
+- `zatca_bill_submissions_total{outcome}` & `zatca_bill_submission_duration_seconds`
+- `zatca_onboarding_attempts_total{outcome}` & `zatca_onboarding_duration_seconds`
+- `zatca_api_requests_total{endpoint,status_code}` & `zatca_api_request_duration_seconds{endpoint}`
+- `zatca_active_tenant_workers` & `zatca_active_branch_workers`
 
 | What | How | Frequency |
 |---|---|---|
 | ZATCA API reachable | `store_status --ping` | Every 6 hours |
 | Unprocessed bills | `SELECT COUNT(*) FROM bill WHERE state < 3` | Every 5 minutes |
-| Failed submissions | Daemon logs (`ERROR:` entries) | Real-time |
+| Failed submissions | Daemon JSON logs (`level=ERROR`) & `zatca_bill_submissions_total` | Real-time |
 | Certificate expiry | Parse `production_certificate` from `branch_zatca` | Daily |
 | Unregistered branches | `store_status --json` → filter `not_registered` | On new branch creation |
 

@@ -54,6 +54,11 @@ type InvoiceClient interface {
 	ReportInvoice(models.InvoiceRequest) (*models.InvoiceResponse, error)
 }
 
+type contextInvoiceClient interface {
+	ClearInvoiceContext(context.Context, models.InvoiceRequest) (*models.InvoiceResponse, error)
+	ReportInvoiceContext(context.Context, models.InvoiceRequest) (*models.InvoiceResponse, error)
+}
+
 // ProductionAdapter preserves the existing ZATCA HTTP client behavior behind
 // the provider seam.
 type ProductionAdapter struct {
@@ -87,8 +92,14 @@ func (p *ProductionAdapter) Submit(ctx context.Context, submission Submission) (
 	}
 	switch submission.Kind {
 	case KindStandard:
+		if cc, ok := p.client.(contextInvoiceClient); ok {
+			return cc.ClearInvoiceContext(ctx, submission.Request)
+		}
 		return p.client.ClearInvoice(submission.Request)
 	case KindSimplified:
+		if cc, ok := p.client.(contextInvoiceClient); ok {
+			return cc.ReportInvoiceContext(ctx, submission.Request)
+		}
 		return p.client.ReportInvoice(submission.Request)
 	default:
 		return nil, fmt.Errorf("provider invoice kind %q is invalid", submission.Kind)

@@ -8,6 +8,14 @@ import (
 
 // QueryBillByID loads a single bill row by ID (for daemon consumption).
 func QueryBillByID(db *sql.DB, billID int64) (*BillRow, error) {
+	return QueryBillByIDContext(context.Background(), db, billID)
+}
+
+// QueryBillByIDContext loads a single bill row by ID using ctx.
+func QueryBillByIDContext(ctx context.Context, db *sql.DB, billID int64) (*BillRow, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	q := `SELECT 
 		b.id,
 		CONCAT('https://ifritah.com/bill/', b.id) AS url,
@@ -62,7 +70,7 @@ func QueryBillByID(db *sql.DB, billID int64) (*BillRow, error) {
 		vatReg      sql.NullString
 		invoiceUUID sql.NullString
 	)
-	err := db.QueryRow(q, billID).Scan(
+	err := db.QueryRowContext(ctx, q, billID).Scan(
 		&b.ID, &url, &b.EffectiveDate, &b.PaymentDue, &state, &discount, &b.BranchID, &b.CompanyID,
 		&totalBefore, &totalVAT, &total, &b.SeqNumber, &merchantID, &note, &b.PaymentMethod,
 		&b.UserName, &userPhone,
