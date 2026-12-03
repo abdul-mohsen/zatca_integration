@@ -252,7 +252,7 @@ func handleDelivery(stream *queue.OrderedStream, tc *tenantCtx, dbName string, b
 		scrubbed := observability.ScrubError(err)
 		span.RecordError(scrubbed)
 		span.SetStatus(codes.Error, scrubbed.Error())
-		observability.RecordBillSubmission(tenantID, "invalid_envelope", dur)
+		observability.RecordBillSubmission("invalid_envelope", dur)
 		slog.ErrorContext(ctx, "terminating invalid envelope",
 			"step", "bill_process",
 			"status", "invalid_envelope",
@@ -275,7 +275,7 @@ func handleDelivery(stream *queue.OrderedStream, tc *tenantCtx, dbName string, b
 	if msg.DBName != dbName || msg.BranchID != branchID || msg.TenantKey != tc.tenant.TenantKey {
 		dur := time.Since(start)
 		span.SetStatus(codes.Error, "envelope target mismatch")
-		observability.RecordBillSubmission(tenantID, "wrong_target", dur)
+		observability.RecordBillSubmission("wrong_target", dur)
 		slog.ErrorContext(ctx, "terminating envelope for mismatched tenant or branch",
 			"step", "bill_process",
 			"status", "wrong_target",
@@ -291,14 +291,14 @@ func handleDelivery(stream *queue.OrderedStream, tc *tenantCtx, dbName string, b
 	switch {
 	case err == nil:
 		span.SetStatus(codes.Ok, "")
-		observability.RecordBillSubmission(tenantID, "success", dur)
+		observability.RecordBillSubmission("success", dur)
 		slog.InfoContext(ctx, "bill processed",
 			"step", "bill_process",
 			"status", "ok",
 			"duration_ms", dur.Milliseconds(),
 		)
 	case errors.Is(err, queue.ErrClaimInFlight), errors.Is(err, queue.ErrChainBusy):
-		observability.RecordBillSubmission(tenantID, "in_flight", dur)
+		observability.RecordBillSubmission("in_flight", dur)
 		slog.InfoContext(ctx, "document still in flight",
 			"step", "bill_process",
 			"status", "in_flight",
@@ -309,7 +309,7 @@ func handleDelivery(stream *queue.OrderedStream, tc *tenantCtx, dbName string, b
 		scrubbed := observability.ScrubError(err)
 		span.RecordError(scrubbed)
 		span.SetStatus(codes.Error, scrubbed.Error())
-		observability.RecordBillSubmission(tenantID, "rejected", dur)
+		observability.RecordBillSubmission("rejected", dur)
 		slog.ErrorContext(ctx, "ZATCA rejected verified bill",
 			"step", "bill_process",
 			"status", "rejected",
@@ -321,7 +321,7 @@ func handleDelivery(stream *queue.OrderedStream, tc *tenantCtx, dbName string, b
 		scrubbed := observability.ScrubError(err)
 		span.RecordError(scrubbed)
 		span.SetStatus(codes.Error, scrubbed.Error())
-		observability.RecordBillSubmission(tenantID, "ambiguous", dur)
+		observability.RecordBillSubmission("ambiguous", dur)
 		slog.ErrorContext(ctx, "ZATCA outcome for bill needs reconciliation",
 			"step", "bill_process",
 			"status", "ambiguous",
@@ -337,7 +337,7 @@ func handleDelivery(stream *queue.OrderedStream, tc *tenantCtx, dbName string, b
 		scrubbed := observability.ScrubError(err)
 		span.RecordError(scrubbed)
 		span.SetStatus(codes.Error, scrubbed.Error())
-		observability.RecordBillSubmission(tenantID, outcome, dur)
+		observability.RecordBillSubmission(outcome, dur)
 		slog.ErrorContext(ctx, "bill not invoiced",
 			"step", "bill_process",
 			"status", outcome,
@@ -350,7 +350,7 @@ func handleDelivery(stream *queue.OrderedStream, tc *tenantCtx, dbName string, b
 		span.RecordError(scrubbed)
 		span.SetStatus(codes.Error, scrubbed.Error())
 		if deliveryBudgetExhausted(raw, tc.maxDeliver) && !errors.Is(err, queue.ErrClaimInFlight) && !errors.Is(err, queue.ErrChainBusy) {
-			observability.RecordBillSubmission(tenantID, "terminal_failure", dur)
+			observability.RecordBillSubmission("terminal_failure", dur)
 			if terminalErr := stream.FinalizePermanentFailure(ctx, msg, err, func() error { return raw.Ack() }); terminalErr == nil {
 				slog.ErrorContext(ctx, "bill reached delivery limit; recorded local terminal failure",
 					"step", "bill_process",
@@ -371,7 +371,7 @@ func handleDelivery(stream *queue.OrderedStream, tc *tenantCtx, dbName string, b
 			alert(tc, fmt.Sprintf("bill %d of branch %d could not be finalized after the retry limit", msg.ID, msg.BranchID), scrubbed)
 			return
 		}
-		observability.RecordBillSubmission(tenantID, "retry", dur)
+		observability.RecordBillSubmission("retry", dur)
 		slog.ErrorContext(ctx, "bill failed without ACK; will be retried",
 			"step", "bill_process",
 			"status", "retry",
@@ -449,7 +449,7 @@ func subscribeOnboardResponder(nc *nats.Conn, js nats.JetStreamContext, tc *tena
 		}
 		replyOnboard(reqCtx, m, err)
 		if err != nil {
-			observability.RecordOnboardingAttempt(tenantID, "rejected", 0)
+			observability.RecordOnboardingAttempt("rejected", 0)
 			slog.WarnContext(reqCtx, "onboarding request rejected",
 				"step", "onboard_intake",
 				"status", "rejected",
@@ -567,7 +567,7 @@ func onboardBranchContext(ctx context.Context, js nats.JetStreamContext, tc *ten
 		scrubbed := observability.ScrubErrorWithValues(err, req.OTP)
 		span.RecordError(scrubbed)
 		span.SetStatus(codes.Error, scrubbed.Error())
-		observability.RecordOnboardingAttempt(tenantID, "error", dur)
+		observability.RecordOnboardingAttempt("error", dur)
 		slog.ErrorContext(ctx, "branch onboarding failed",
 			"step", "onboard",
 			"status", "error",
@@ -579,7 +579,7 @@ func onboardBranchContext(ctx context.Context, js nats.JetStreamContext, tc *ten
 	}
 	dur := time.Since(start)
 	span.SetStatus(codes.Ok, "")
-	observability.RecordOnboardingAttempt(tenantID, "success", dur)
+	observability.RecordOnboardingAttempt("success", dur)
 	slog.InfoContext(ctx, "branch onboarding completed",
 		"step", "onboard",
 		"status", "ok",

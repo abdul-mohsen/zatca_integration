@@ -288,8 +288,8 @@ func TestInitGracefulWithUnreachableCollector(t *testing.T) {
 }
 
 func TestMetricsExpositionContainsZATCAMetrics(t *testing.T) {
-	RecordBillSubmission("tenant-test", "success", 120*time.Millisecond)
-	RecordOnboardingAttempt("tenant-test", "success", 2*time.Second)
+	RecordBillSubmission("success", 120*time.Millisecond)
+	RecordOnboardingAttempt("success", 2*time.Second)
 	RecordZATCAAPIRequest("/e-invoicing/core/invoices/reporting/single", 200, false, 50*time.Millisecond)
 	SetActiveTenantWorkers(2)
 	SetActiveBranchWorkers(3)
@@ -303,10 +303,10 @@ func TestMetricsExpositionContainsZATCAMetrics(t *testing.T) {
 	}
 	body := rec.Body.String()
 	for _, metricName := range []string{
-		"zatca_bill_submissions_total",
-		"zatca_bill_submission_duration_seconds",
-		"zatca_onboarding_attempts_total",
-		"zatca_onboarding_duration_seconds",
+		`zatca_bill_submissions_total{outcome="success"}`,
+		"zatca_bill_submission_duration_seconds_count",
+		`zatca_onboarding_attempts_total{outcome="success"}`,
+		"zatca_onboarding_duration_seconds_count",
 		"zatca_api_requests_total",
 		"zatca_api_request_duration_seconds",
 		"zatca_active_tenant_workers",
@@ -315,5 +315,8 @@ func TestMetricsExpositionContainsZATCAMetrics(t *testing.T) {
 		if !strings.Contains(body, metricName) {
 			t.Errorf("/metrics output missing %q", metricName)
 		}
+	}
+	if strings.Contains(body, `tenant="`) {
+		t.Errorf("/metrics output must not emit tenant labels (stripped downstream by Alloy):\n%s", body)
 	}
 }

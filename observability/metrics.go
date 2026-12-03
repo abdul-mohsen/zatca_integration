@@ -17,10 +17,10 @@ type Metrics struct {
 	Registry *prometheus.Registry
 
 	BillSubmissionsTotal          *prometheus.CounterVec
-	BillSubmissionDurationSeconds *prometheus.HistogramVec
+	BillSubmissionDurationSeconds prometheus.Histogram
 
 	OnboardingAttemptsTotal   *prometheus.CounterVec
-	OnboardingDurationSeconds *prometheus.HistogramVec
+	OnboardingDurationSeconds prometheus.Histogram
 
 	APIRequestsTotal          *prometheus.CounterVec
 	APIRequestDurationSeconds *prometheus.HistogramVec
@@ -48,32 +48,30 @@ func NewMetrics() *Metrics {
 		BillSubmissionsTotal: prometheus.NewCounterVec(
 			prometheus.CounterOpts{
 				Name: "zatca_bill_submissions_total",
-				Help: "Total number of ZATCA bill deliveries processed, partitioned by tenant and outcome.",
+				Help: "Total number of ZATCA bill deliveries processed, partitioned by outcome.",
 			},
-			[]string{"tenant", "outcome"},
+			[]string{"outcome"},
 		),
-		BillSubmissionDurationSeconds: prometheus.NewHistogramVec(
+		BillSubmissionDurationSeconds: prometheus.NewHistogram(
 			prometheus.HistogramOpts{
 				Name:    "zatca_bill_submission_duration_seconds",
 				Help:    "Duration of ZATCA bill processing deliveries in seconds.",
 				Buckets: []float64{0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60},
 			},
-			[]string{"tenant"},
 		),
 		OnboardingAttemptsTotal: prometheus.NewCounterVec(
 			prometheus.CounterOpts{
 				Name: "zatca_onboarding_attempts_total",
-				Help: "Total number of ZATCA branch onboarding attempts, partitioned by tenant and outcome.",
+				Help: "Total number of ZATCA branch onboarding attempts, partitioned by outcome.",
 			},
-			[]string{"tenant", "outcome"},
+			[]string{"outcome"},
 		),
-		OnboardingDurationSeconds: prometheus.NewHistogramVec(
+		OnboardingDurationSeconds: prometheus.NewHistogram(
 			prometheus.HistogramOpts{
 				Name:    "zatca_onboarding_duration_seconds",
 				Help:    "Duration of ZATCA branch onboarding runs in seconds.",
 				Buckets: []float64{0.1, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300},
 			},
-			[]string{"tenant"},
 		),
 		APIRequestsTotal: prometheus.NewCounterVec(
 			prometheus.CounterOpts{
@@ -135,24 +133,22 @@ func MetricsHandler() http.Handler {
 }
 
 // RecordBillSubmission records a processed bill delivery outcome and duration.
-func RecordBillSubmission(tenant, outcome string, duration time.Duration) {
+func RecordBillSubmission(outcome string, duration time.Duration) {
 	m := DefaultMetrics()
-	t := normalizeLabel(tenant)
 	o := normalizeLabel(outcome)
-	m.BillSubmissionsTotal.WithLabelValues(t, o).Inc()
+	m.BillSubmissionsTotal.WithLabelValues(o).Inc()
 	if duration >= 0 {
-		m.BillSubmissionDurationSeconds.WithLabelValues(t).Observe(duration.Seconds())
+		m.BillSubmissionDurationSeconds.Observe(duration.Seconds())
 	}
 }
 
 // RecordOnboardingAttempt records a branch onboarding attempt outcome and duration.
-func RecordOnboardingAttempt(tenant, outcome string, duration time.Duration) {
+func RecordOnboardingAttempt(outcome string, duration time.Duration) {
 	m := DefaultMetrics()
-	t := normalizeLabel(tenant)
 	o := normalizeLabel(outcome)
-	m.OnboardingAttemptsTotal.WithLabelValues(t, o).Inc()
+	m.OnboardingAttemptsTotal.WithLabelValues(o).Inc()
 	if duration >= 0 {
-		m.OnboardingDurationSeconds.WithLabelValues(t).Observe(duration.Seconds())
+		m.OnboardingDurationSeconds.Observe(duration.Seconds())
 	}
 }
 

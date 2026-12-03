@@ -643,9 +643,9 @@ When `--nats-monitor` is enabled, the daemon exposes Prometheus metrics at `GET 
 - When `METRICS_TOKEN` is unset, `GET /metrics` falls back to `MONITOR_PASS` HTTP Basic Auth (failing closed with `401` if neither is configured).
 - `/healthz` remains protected by `MONITOR_PASS` HTTP Basic Auth.
 
-Exported ZATCA metrics:
-- `zatca_bill_submissions_total{tenant,outcome}` & `zatca_bill_submission_duration_seconds{tenant}`
-- `zatca_onboarding_attempts_total{tenant,outcome}` & `zatca_onboarding_duration_seconds{tenant}`
+Exported ZATCA metrics (bounded cardinality — per-tenant attribution lives on traces and JSON logs):
+- `zatca_bill_submissions_total{outcome}` & `zatca_bill_submission_duration_seconds`
+- `zatca_onboarding_attempts_total{outcome}` & `zatca_onboarding_duration_seconds`
 - `zatca_api_requests_total{endpoint,status_code}` & `zatca_api_request_duration_seconds{endpoint}`
 - `zatca_active_tenant_workers` & `zatca_active_branch_workers`
 
