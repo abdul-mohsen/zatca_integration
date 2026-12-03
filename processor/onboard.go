@@ -1,12 +1,18 @@
 package processor
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/zatca-go/zatca/config"
+	"github.com/zatca-go/zatca/observability"
 	"github.com/zatca-go/zatca/secutil"
 	"github.com/zatca-go/zatca/zatca"
 )
@@ -22,10 +28,32 @@ import (
 // values take precedence over any company/store joins so what the user
 // entered is what gets sent to ZATCA.
 func OnboardBranch(db *sql.DB, baseCfg *config.Config, branchID int64, otp string, encKey *secutil.Key) error {
-	branch, err := loadOnboardBranch(db, branchID, encKey)
+	return OnboardBranchContext(context.Background(), db, baseCfg, branchID, otp, encKey)
+}
+
+// OnboardBranchContext performs the full ZATCA onboarding for a branch using
+// ctx for distributed tracing child spans and structured logging.
+func OnboardBranchContext(ctx context.Context, db *sql.DB, baseCfg *config.Config, branchID int64, otp string, encKey *secutil.Key) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx = observability.WithCorrelation(ctx, observability.Correlation{BranchID: branchID})
+
+	loadCtx, loadSpan := observability.Tracer().Start(
+		ctx,
+		"zatca.onboard.db_load",
+		trace.WithAttributes(attribute.Int64("branch.id", branchID)),
+	)
+	branch, err := loadOnboardBranchContext(loadCtx, db, branchID, encKey)
 	if err != nil {
+		scrubbed := observability.ScrubError(err)
+		loadSpan.RecordError(scrubbed)
+		loadSpan.SetStatus(codes.Error, scrubbed.Error())
+		loadSpan.End()
 		return err
 	}
+	loadSpan.SetStatus(codes.Ok, "")
+	loadSpan.End()
 
 	tp := branch.taxpayer()
 	if err := tp.Validate(); err != nil {
@@ -50,8 +78,14 @@ func OnboardBranch(db *sql.DB, baseCfg *config.Config, branchID int64, otp strin
 	cfg := tp.Config(baseCfg.Env, otp)
 	svc := zatca.New(cfg)
 
-	log.Printf("Onboard branch %d: company=%s branch=%s vat=%s env=%s",
-		branchID, branch.CompanyName, branch.BranchName, branch.VATReg, cfg.Env)
+	slog.InfoContext(ctx, "starting branch onboarding",
+		"step", "onboard",
+		"status", "started",
+		"company", branch.CompanyName,
+		"branch", branch.BranchName,
+		"vat", branch.VATReg,
+		"env", string(cfg.Env),
+	)
 
 	// Step 1: CSR + private key.
 	//
@@ -70,10 +104,26 @@ func OnboardBranch(db *sql.DB, baseCfg *config.Config, branchID int64, otp strin
 
 	var csrPEM, privateKey string
 	if branch.ExistingCSR != "" {
-		log.Printf("Branch %d: discarding stale CSR (no compliance cert saved); generating fresh CSR with new OTP", branchID)
+		slog.InfoContext(ctx, "discarding stale CSR without compliance cert; generating fresh CSR",
+			"step", "csr_generate",
+			"status", "retrying",
+		)
 	}
+
+	csrCtx, csrSpan := observability.Tracer().Start(
+		ctx,
+		"zatca.onboard.csr_generate",
+		trace.WithAttributes(
+			attribute.Int64("branch.id", branchID),
+			attribute.String("zatca.env", string(cfg.Env)),
+		),
+	)
 	csrResult, err := svc.SDK.GenerateCSR(cfg.CSR)
 	if err != nil {
+		scrubbed := observability.ScrubErrorWithValues(err, otp)
+		csrSpan.RecordError(scrubbed)
+		csrSpan.SetStatus(codes.Error, scrubbed.Error())
+		csrSpan.End()
 		return fmt.Errorf("step 1 (generate CSR): %w", err)
 	}
 	csrPEM = csrResult.CSR
@@ -82,32 +132,62 @@ func OnboardBranch(db *sql.DB, baseCfg *config.Config, branchID int64, otp strin
 	// without re-running CSR generation.
 	encKey2, err := encKey.Encrypt(privateKey)
 	if err != nil {
+		scrubbed := observability.ScrubErrorWithValues(err, otp, privateKey)
+		csrSpan.RecordError(scrubbed)
+		csrSpan.SetStatus(codes.Error, scrubbed.Error())
+		csrSpan.End()
 		return fmt.Errorf("step 1 (encrypt private key): %w", err)
 	}
-	if err := saveOnboardCSR(db, branchID, cfg, csrPEM, encKey2, tp.TIN, tp.ComputerNumber); err != nil {
+	if err := saveOnboardCSRContext(csrCtx, db, branchID, cfg, csrPEM, encKey2, tp.TIN, tp.ComputerNumber); err != nil {
+		scrubbed := observability.ScrubErrorWithValues(err, otp, privateKey)
+		csrSpan.RecordError(scrubbed)
+		csrSpan.SetStatus(codes.Error, scrubbed.Error())
+		csrSpan.End()
 		return fmt.Errorf("step 1 (persist CSR): %w", err)
 	}
+	csrSpan.SetStatus(codes.Ok, "")
+	csrSpan.End()
 	svc.SDK.SetCredentials(privateKey, "")
 
 	// Run the rest of onboarding (compliance CSID → 6 invoices → production CSID)
 	// using the already-generated key.
-	result, err := svc.OnboardWithCSR(csrPEM, privateKey)
+	result, err := svc.OnboardWithCSRContext(ctx, csrPEM, privateKey)
 	if err != nil {
 		return fmt.Errorf("onboarding failed: %w", err)
 	}
 
-	log.Printf("Branch %d: Onboarding succeeded! Saving credentials...", branchID)
+	slog.InfoContext(ctx, "ZATCA onboarding succeeded; saving encrypted credentials",
+		"step", "db_save",
+		"status", "started",
+	)
 
+	saveCtx, saveSpan := observability.Tracer().Start(
+		ctx,
+		"zatca.onboard.db_save",
+		trace.WithAttributes(attribute.Int64("branch.id", branchID)),
+	)
 	encPriv, err := encKey.Encrypt(privateKey)
 	if err != nil {
+		scrubbed := observability.ScrubErrorWithValues(err, otp, privateKey, result.ComplianceSecret, result.ProductionSecret)
+		saveSpan.RecordError(scrubbed)
+		saveSpan.SetStatus(codes.Error, scrubbed.Error())
+		saveSpan.End()
 		return fmt.Errorf("encrypt private key: %w", err)
 	}
 	encCompSecret, err := encKey.Encrypt(result.ComplianceSecret)
 	if err != nil {
+		scrubbed := observability.ScrubErrorWithValues(err, otp, privateKey, result.ComplianceSecret, result.ProductionSecret)
+		saveSpan.RecordError(scrubbed)
+		saveSpan.SetStatus(codes.Error, scrubbed.Error())
+		saveSpan.End()
 		return fmt.Errorf("encrypt compliance secret: %w", err)
 	}
 	encProdSecret, err := encKey.Encrypt(result.ProductionSecret)
 	if err != nil {
+		scrubbed := observability.ScrubErrorWithValues(err, otp, privateKey, result.ComplianceSecret, result.ProductionSecret)
+		saveSpan.RecordError(scrubbed)
+		saveSpan.SetStatus(codes.Error, scrubbed.Error())
+		saveSpan.End()
 		return fmt.Errorf("encrypt production secret: %w", err)
 	}
 
@@ -137,7 +217,7 @@ func OnboardBranch(db *sql.DB, baseCfg *config.Config, branchID int64, otp strin
 		zatca_production_request_id = VALUES(zatca_production_request_id),
 		zatca_registered_at = NOW()`
 
-	if _, err := db.Exec(credQ,
+	if _, err := db.ExecContext(saveCtx, credQ,
 		branchID,
 		cfg.CSR.OrgIdentifier,
 		cfg.CSR.OrgUnit,
@@ -160,10 +240,19 @@ func OnboardBranch(db *sql.DB, baseCfg *config.Config, branchID int64, otp strin
 		encProdSecret,
 		result.ProductionRequestID,
 	); err != nil {
+		scrubbed := observability.ScrubErrorWithValues(err, otp, privateKey, result.ComplianceSecret, result.ProductionSecret)
+		saveSpan.RecordError(scrubbed)
+		saveSpan.SetStatus(codes.Error, scrubbed.Error())
+		saveSpan.End()
 		return fmt.Errorf("save credentials to DB: %w", err)
 	}
+	saveSpan.SetStatus(codes.Ok, "")
+	saveSpan.End()
 
-	log.Printf("Branch %d: Registration complete.", branchID)
+	slog.InfoContext(ctx, "branch ZATCA registration complete",
+		"step", "db_save",
+		"status", "ok",
+	)
 	return nil
 }
 
@@ -216,12 +305,12 @@ func (b *onboardBranchData) taxpayer() *config.Taxpayer {
 	}
 }
 
-// loadOnboardBranch reads everything we need to onboard a branch.
+// loadOnboardBranchContext reads everything we need to onboard a branch.
 // branch_zatca_config is the authoritative source for the CSR-facing
 // fields (the user filled them through the backend UI). The company/store
 // join is used purely as a fallback so this still works for branches
 // where the row hasn't been pre-populated.
-func loadOnboardBranch(db *sql.DB, branchID int64, encKey *secutil.Key) (*onboardBranchData, error) {
+func loadOnboardBranchContext(ctx context.Context, db *sql.DB, branchID int64, encKey *secutil.Key) (*onboardBranchData, error) {
 	q := `SELECT
 		COALESCE(c.name, '') AS company_name,
 		COALESCE(c.name_ar, '') AS company_name_ar,
@@ -267,7 +356,7 @@ func loadOnboardBranch(db *sql.DB, branchID int64, encKey *secutil.Key) (*onboar
 		bzVAT, bzCRN, bzStreet, bzBuilding, bzDistrict, bzPostal            string
 		bzCSR, bzPriv, bzTIN, bzUUID, bzCompCert                            string
 	)
-	err := db.QueryRow(q, branchID).Scan(
+	err := db.QueryRowContext(ctx, q, branchID).Scan(
 		&companyName, &companyNameAR, &companyVAT, &companyCRN, &branchName,
 		&sStreet, &sBuilding, &sDistrict, &sCity, &sPostal, &sCountry, &companyBiz,
 		&bzOrgID, &bzOrgUnit, &bzOrgName, &bzCountry, &bzLocation, &bzBiz,
@@ -319,9 +408,9 @@ func loadOnboardBranch(db *sql.DB, branchID int64, encKey *secutil.Key) (*onboar
 	return d, nil
 }
 
-// saveOnboardCSR persists the CSR + encrypted private key after step 1
+// saveOnboardCSRContext persists the CSR + encrypted private key after step 1
 // so that retries can reuse them and operators can debug failures.
-func saveOnboardCSR(db *sql.DB, branchID int64, cfg *config.Config, csrPEM, encryptedPrivateKey, tin, computerNumber string) error {
+func saveOnboardCSRContext(ctx context.Context, db *sql.DB, branchID int64, cfg *config.Config, csrPEM, encryptedPrivateKey, tin, computerNumber string) error {
 	q := `INSERT INTO branch_zatca_config
 		(branch_id, csr_org_identifier, csr_org_unit, csr_org_name, csr_country, csr_location, business_category, zatca_csr, zatca_private_key, csr_tin, csr_computer_number)
 	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -336,7 +425,7 @@ func saveOnboardCSR(db *sql.DB, branchID int64, cfg *config.Config, csrPEM, encr
 		zatca_private_key = VALUES(zatca_private_key),
 		csr_tin = VALUES(csr_tin),
 		csr_computer_number = VALUES(csr_computer_number)`
-	_, err := db.Exec(q, branchID,
+	_, err := db.ExecContext(ctx, q, branchID,
 		cfg.CSR.OrgIdentifier, cfg.CSR.OrgUnit, cfg.CSR.OrgName, cfg.CSR.Country,
 		cfg.CSR.Location, cfg.CSR.BusinessCategory,
 		csrPEM, encryptedPrivateKey, tin, computerNumber,

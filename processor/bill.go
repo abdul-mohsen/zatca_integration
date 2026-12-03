@@ -11,10 +11,15 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/zatca-go/zatca/client"
 	"github.com/zatca-go/zatca/config"
 	"github.com/zatca-go/zatca/invoice"
 	"github.com/zatca-go/zatca/models"
+	"github.com/zatca-go/zatca/observability"
 	"github.com/zatca-go/zatca/provider"
 	"github.com/zatca-go/zatca/queue"
 	"github.com/zatca-go/zatca/zatca"
@@ -43,29 +48,60 @@ type BillPipeline struct {
 }
 
 // Prepare loads and verifies the bill. A bill that cannot be reported is refused here, before any number is booked.
-func (p *BillPipeline) Prepare(_ context.Context, msg queue.Message) (queue.Prepared, error) {
+func (p *BillPipeline) Prepare(ctx context.Context, msg queue.Message) (queue.Prepared, error) {
+	ctx, span := observability.Tracer().Start(
+		ctx,
+		"zatca.bill.prepare",
+		trace.WithAttributes(
+			attribute.Int64("branch.id", msg.BranchID),
+			attribute.Int64("erp.bill_id", msg.ID),
+			attribute.String("erp.event_id", msg.EventID),
+		),
+	)
+	defer span.End()
+
 	svc, cfg, err := p.Service(msg.BranchID)
 	if err != nil {
+		scrubbed := observability.ScrubError(err)
+		span.RecordError(scrubbed)
+		span.SetStatus(codes.Error, scrubbed.Error())
 		return nil, err
 	}
-	bill, err := QueryBillByID(p.DB, msg.ID)
+	bill, err := QueryBillByIDContext(ctx, p.DB, msg.ID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("%w: bill %d does not exist", queue.ErrRejectedInput, msg.ID)
+		outErr := fmt.Errorf("%w: bill %d does not exist", queue.ErrRejectedInput, msg.ID)
+		span.RecordError(outErr)
+		span.SetStatus(codes.Error, outErr.Error())
+		return nil, outErr
 	}
 	if err != nil {
+		scrubbed := observability.ScrubError(err)
+		span.RecordError(scrubbed)
+		span.SetStatus(codes.Error, scrubbed.Error())
 		return nil, err
 	}
-	products, err := LoadProducts(p.DB, msg.ID)
+	products, err := LoadProductsContext(ctx, p.DB, msg.ID)
 	if err != nil {
-		return nil, fmt.Errorf("load products failed for bill %d: %w", msg.ID, err)
+		outErr := fmt.Errorf("load products failed for bill %d: %w", msg.ID, err)
+		scrubbed := observability.ScrubError(outErr)
+		span.RecordError(scrubbed)
+		span.SetStatus(codes.Error, scrubbed.Error())
+		return nil, outErr
 	}
 	if err := verifyBill(cfg, msg, *bill, products); err != nil {
-		return nil, fmt.Errorf("%w: bill %d: %v", queue.ErrRejectedInput, msg.ID, err)
+		outErr := fmt.Errorf("%w: bill %d: %v", queue.ErrRejectedInput, msg.ID, err)
+		span.RecordError(outErr)
+		span.SetStatus(codes.Error, outErr.Error())
+		return nil, outErr
 	}
 	issueTime, err := ParseDates(bill.EffectiveDate, bill.PaymentDue, bill.ID)
 	if err != nil {
-		return nil, fmt.Errorf("%w: bill %d: %v", queue.ErrRejectedInput, msg.ID, err)
+		outErr := fmt.Errorf("%w: bill %d: %v", queue.ErrRejectedInput, msg.ID, err)
+		span.RecordError(outErr)
+		span.SetStatus(codes.Error, outErr.Error())
+		return nil, outErr
 	}
+	span.SetStatus(codes.Ok, "")
 	return &billDocument{svc: svc, cfg: cfg, bill: *bill, products: products, issueTime: issueTime}, nil
 }
 
@@ -73,11 +109,30 @@ func (p *BillPipeline) Prepare(_ context.Context, msg queue.Message) (queue.Prep
 // ZATCA is an outcome, and so is an answer that needs reconciliation. Any other failure is technical, and the stored XML is
 // sent again later.
 func (p *BillPipeline) Submit(ctx context.Context, invoice queue.SignedInvoice) (queue.Outcome, error) {
+	ctx, span := observability.Tracer().Start(
+		ctx,
+		"zatca.bill.submit",
+		trace.WithAttributes(
+			attribute.Int64("branch.id", invoice.BranchID),
+			attribute.Int64("erp.bill_id", invoice.SourceID),
+			attribute.String("zatca.invoice_kind", invoice.Kind),
+			attribute.String("zatca.invoice_uuid", invoice.UUID),
+		),
+	)
+	defer span.End()
+
 	if err := invoice.Validate(); err != nil {
-		return queue.Outcome{}, fmt.Errorf("cannot submit bill %d: %w", invoice.SourceID, err)
+		outErr := fmt.Errorf("cannot submit bill %d: %w", invoice.SourceID, err)
+		scrubbed := observability.ScrubError(outErr)
+		span.RecordError(scrubbed)
+		span.SetStatus(codes.Error, scrubbed.Error())
+		return queue.Outcome{}, outErr
 	}
 	svc, cfg, err := p.Service(invoice.BranchID)
 	if err != nil {
+		scrubbed := observability.ScrubError(err)
+		span.RecordError(scrubbed)
+		span.SetStatus(codes.Error, scrubbed.Error())
 		return queue.Outcome{}, err
 	}
 	requestBuilder := p.RequestBuilder
@@ -86,14 +141,23 @@ func (p *BillPipeline) Submit(ctx context.Context, invoice queue.SignedInvoice) 
 	}
 	apiReq, err := requestBuilder(svc, invoice.SignedXML)
 	if err != nil {
+		scrubbed := observability.ScrubError(err)
+		span.RecordError(scrubbed)
+		span.SetStatus(codes.Error, scrubbed.Error())
 		return queue.Outcome{}, err
 	}
 	if apiReq.InvoiceHash != "" && apiReq.InvoiceHash != invoice.Hash {
-		return queue.Outcome{}, fmt.Errorf("stored hash of bill %d does not match its signed XML", invoice.SourceID)
+		outErr := fmt.Errorf("stored hash of bill %d does not match its signed XML", invoice.SourceID)
+		span.RecordError(outErr)
+		span.SetStatus(codes.Error, outErr.Error())
+		return queue.Outcome{}, outErr
 	}
 
 	adapter, err := p.providerAdapter(invoice.BranchID, svc, cfg)
 	if err != nil {
+		scrubbed := observability.ScrubError(err)
+		span.RecordError(scrubbed)
+		span.SetStatus(codes.Error, scrubbed.Error())
 		return queue.Outcome{}, err
 	}
 	kind := provider.KindSimplified
@@ -107,12 +171,29 @@ func (p *BillPipeline) Submit(ctx context.Context, invoice queue.SignedInvoice) 
 		SignedXML: invoice.SignedXML,
 	})
 	if err != nil {
-		return rejectionOutcome(invoice, err)
+		outcome, rejErr := rejectionOutcome(invoice, err)
+		if outcome.State != "" {
+			span.SetAttributes(attribute.String("zatca.outcome", outcome.State))
+		}
+		if rejErr != nil {
+			scrubbed := observability.ScrubError(rejErr)
+			span.RecordError(scrubbed)
+			span.SetStatus(codes.Error, scrubbed.Error())
+		} else {
+			span.SetStatus(codes.Ok, "")
+		}
+		return outcome, rejErr
 	}
 	if resp == nil {
-		return queue.Outcome{}, fmt.Errorf("ZATCA returned no response for bill %d", invoice.SourceID)
+		outErr := fmt.Errorf("ZATCA returned no response for bill %d", invoice.SourceID)
+		span.RecordError(outErr)
+		span.SetStatus(codes.Error, outErr.Error())
+		return queue.Outcome{}, outErr
 	}
-	return responseOutcome(invoice.Kind, resp), nil
+	outcome := responseOutcome(invoice.Kind, resp)
+	span.SetAttributes(attribute.String("zatca.outcome", outcome.State))
+	span.SetStatus(codes.Ok, "")
+	return outcome, nil
 }
 
 func (p *BillPipeline) providerAdapter(branchID int64, svc *zatca.Service, cfg *config.Config) (provider.Adapter, error) {
@@ -277,39 +358,73 @@ type billDocument struct {
 
 // Build builds the invoice with the booked UUID, ICV, and previous hash, then signs it and computes its hash and QR code.
 // Nothing is sent to ZATCA here.
-func (d *billDocument) Build(_ context.Context, booking queue.Booking) (queue.SignedInvoice, error) {
+func (d *billDocument) Build(ctx context.Context, booking queue.Booking) (queue.SignedInvoice, error) {
+	_, span := observability.Tracer().Start(
+		ctx,
+		"zatca.bill.sign",
+		trace.WithAttributes(
+			attribute.Int64("branch.id", booking.BranchID),
+			attribute.Int64("erp.bill_id", d.bill.ID),
+			attribute.Int64("zatca.icv", int64(booking.ICV)),
+			attribute.String("zatca.invoice_uuid", booking.UUID),
+		),
+	)
+	defer span.End()
+
 	inv := buildBillInvoice(d.cfg, d.bill, d.products, d.issueTime, booking)
 	xmlStr, err := inv.ToXML()
 	if err != nil {
-		return queue.SignedInvoice{}, fmt.Errorf("build XML of bill %d: %w", d.bill.ID, err)
+		outErr := fmt.Errorf("build XML of bill %d: %w", d.bill.ID, err)
+		scrubbed := observability.ScrubError(outErr)
+		span.RecordError(scrubbed)
+		span.SetStatus(codes.Error, scrubbed.Error())
+		return queue.SignedInvoice{}, outErr
 	}
 	signedXML, hash, err := d.svc.SDK.SignInvoice(xmlStr)
 	if err != nil {
-		return queue.SignedInvoice{}, fmt.Errorf("sign bill %d: %w", d.bill.ID, err)
+		outErr := fmt.Errorf("sign bill %d: %w", d.bill.ID, err)
+		scrubbed := observability.ScrubError(outErr)
+		span.RecordError(scrubbed)
+		span.SetStatus(codes.Error, scrubbed.Error())
+		return queue.SignedInvoice{}, outErr
 	}
 	apiReq, err := apiRequest(d.svc, signedXML)
 	if err != nil {
+		scrubbed := observability.ScrubError(err)
+		span.RecordError(scrubbed)
+		span.SetStatus(codes.Error, scrubbed.Error())
 		return queue.SignedInvoice{}, err
 	}
 	if apiReq.UUID != booking.UUID {
-		return queue.SignedInvoice{}, fmt.Errorf("signed bill %d carries UUID %s, not the booked %s",
+		outErr := fmt.Errorf("signed bill %d carries UUID %s, not the booked %s",
 			d.bill.ID, apiReq.UUID, booking.UUID)
+		span.RecordError(outErr)
+		span.SetStatus(codes.Error, outErr.Error())
+		return queue.SignedInvoice{}, outErr
 	}
 	invoiceHash := apiReq.InvoiceHash
 	if invoiceHash == "" {
 		invoiceHash = hash
 	}
 	if invoiceHash == "" {
-		return queue.SignedInvoice{}, fmt.Errorf("signed bill %d has no invoice hash", d.bill.ID)
+		outErr := fmt.Errorf("signed bill %d has no invoice hash", d.bill.ID)
+		span.RecordError(outErr)
+		span.SetStatus(codes.Error, outErr.Error())
+		return queue.SignedInvoice{}, outErr
 	}
 	qr, err := d.svc.SDK.GenerateQR(signedXML)
 	if err != nil {
-		return queue.SignedInvoice{}, fmt.Errorf("QR code of bill %d: %w", d.bill.ID, err)
+		outErr := fmt.Errorf("QR code of bill %d: %w", d.bill.ID, err)
+		scrubbed := observability.ScrubError(outErr)
+		span.RecordError(scrubbed)
+		span.SetStatus(codes.Error, scrubbed.Error())
+		return queue.SignedInvoice{}, outErr
 	}
 	kind := queue.InvoiceSimplified
 	if inv.IsStandard() {
 		kind = queue.InvoiceStandard
 	}
+	span.SetStatus(codes.Ok, "")
 	return queue.SignedInvoice{
 		SourceID:  d.bill.ID,
 		BranchID:  booking.BranchID,

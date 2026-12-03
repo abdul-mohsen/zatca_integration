@@ -2,10 +2,12 @@ package main
 
 import (
 	"fmt"
-	"log"
+	"log/slog"
 	"net/smtp"
 	"os"
 	"strings"
+
+	"github.com/zatca-go/zatca/observability"
 )
 
 // sendAlert sends a failure notification email about one item of a tenant: a bill, or an onboarding.
@@ -28,9 +30,9 @@ func sendAlert(recipients, what, dbName string, processErr error) {
 		"ZATCA processing failed.\n\n"+
 			"Tenant DB: %s\n"+
 			"Item: %s\n"+
-			"Error: %v\n\n"+
+			"Error: %s\n\n"+
 			"The item is not invoiced or not submitted. Fix the cause; a bill that was not invoiced is retried by the daemon.",
-		dbName, what, processErr,
+		dbName, what, observability.ScrubErrorString(processErr),
 	)
 
 	toList := strings.Split(recipients, ",")
@@ -48,9 +50,18 @@ func sendAlert(recipients, what, dbName string, processErr error) {
 
 	addr := smtpHost + ":" + smtpPort
 	if err := smtp.SendMail(addr, auth, fromAddr, toList, []byte(emailBody)); err != nil {
-		log.Printf("WARN: failed to send alert email to %s: %v", recipients, err)
+		slog.Warn("failed to send alert email",
+			"step", "alert_email",
+			"status", "error",
+			"db_name", dbName,
+			"error", observability.ScrubErrorString(err),
+		)
 	} else {
-		log.Printf("Alert email sent to %s for %s", recipients, what)
+		slog.Info("alert email sent",
+			"step", "alert_email",
+			"status", "ok",
+			"db_name", dbName,
+		)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"flag"
 	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/zatca-go/zatca/config"
 	"github.com/zatca-go/zatca/dbutil"
+	"github.com/zatca-go/zatca/observability"
 	"github.com/zatca-go/zatca/provider"
 	"github.com/zatca-go/zatca/secutil"
 	"github.com/zatca-go/zatca/tenant"
@@ -112,27 +114,65 @@ func main() {
 		}
 		os.Exit(exitCode)
 	}
+	obsShutdown, obsErr := observability.Init(context.Background())
+	if obsErr != nil {
+		slog.Warn("observability initialization warning",
+			"step", "startup",
+			"status", "degraded",
+			"error", observability.ScrubErrorString(obsErr),
+		)
+	}
+	shutdownObservability := func() {
+		if obsShutdown == nil {
+			return
+		}
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutdownCancel()
+		if err := obsShutdown(shutdownCtx); err != nil {
+			slog.Warn("observability shutdown error",
+				"step", "shutdown",
+				"status", "error",
+				"error", observability.ScrubErrorString(err),
+			)
+		}
+	}
+	defer shutdownObservability()
+
+	fatal := func(msg string, err error) {
+		if err != nil {
+			slog.Error(msg, "step", "startup", "status", "error", "error", observability.ScrubErrorString(err))
+		} else {
+			slog.Error(msg, "step", "startup", "status", "error")
+		}
+		shutdownObservability()
+		os.Exit(1)
+	}
+
 	if *masterDSN == "" || *baseDSN == "" {
-		log.Fatal("Database connection required: use --master-dsn/--base-dsn OR --db-user/--db-pass/--db-host")
+		fatal("Database connection required: use --master-dsn/--base-dsn OR --db-user/--db-pass/--db-host", nil)
 	}
 
 	resolvedDBPrefix, err := tenant.ResolveDBPrefix(*tenantDBPrefix, *tenantNamePrefix)
 	if err != nil {
-		log.Fatalf("Tenant prefix configuration: %v", err)
+		fatal("Tenant prefix configuration failed", err)
 	}
 	if resolvedDBPrefix != "" {
-		log.Printf("Scoping tenant discovery to db_name prefix %q", resolvedDBPrefix)
+		slog.Info("scoping tenant discovery to db_name prefix",
+			"step", "startup",
+			"status", "ok",
+			"tenant_db_prefix", resolvedDBPrefix,
+		)
 	}
 
 	// Parse encryption key for sensitive DB columns (required)
 	encKey, err := secutil.NewKey(os.Getenv("ENCRYPT_KEY"))
 	if err != nil {
-		log.Fatalf("ENCRYPT_KEY is required: %v (generate with: openssl rand -base64 32)", err)
+		fatal("ENCRYPT_KEY is required (generate with: openssl rand -base64 32)", err)
 	}
 
 	mode, err := config.ParseNATSMode(*natsMode)
 	if err != nil {
-		log.Fatal(err)
+		fatal("Invalid NATS mode", err)
 	}
 	natsCfg := config.NATSConfig{
 		Mode:                            mode,
@@ -174,28 +214,28 @@ func main() {
 	}
 	natsRT, err := openNATS(natsCfg, os.Getenv("MONITOR_PASS"), readiness)
 	if err != nil {
-		log.Fatalf("NATS startup: %v", err)
+		fatal("NATS startup failed", err)
 	}
 	defer natsRT.close()
 	js, err := natsRT.conn.JetStream()
 	if err != nil {
-		log.Fatalf("jetstream: %v", err)
+		fatal("JetStream initialization failed", err)
 	}
 
 	if err := ensureStream(js, mode); err != nil {
-		log.Fatalf("ZATCA stream: %v", err)
+		fatal("ZATCA stream initialization failed", err)
 	}
-	log.Printf("NATS ready in %s mode", mode)
+	slog.Info("NATS ready", "step", "startup", "status", "ok", "nats_mode", string(mode))
 
 	providerFactory, err := newProviderFactory(*providerMode, *providerScenario)
 	if err != nil {
-		log.Fatalf("ZATCA provider configuration: %v", err)
+		fatal("ZATCA provider configuration failed", err)
 	}
 
 	// ── 2. Open master DB; tenant discovery is reconciled continuously ──
 	masterDBConn, err := sql.Open("mysql", *masterDSN)
 	if err != nil {
-		log.Fatalf("open master db: %v", err)
+		fatal("open master db failed", err)
 	}
 	// Recycle connections to avoid stale-idle broken-pipe warnings
 	// (Docker bridge / NAT drops long-idle TCP).
@@ -224,7 +264,11 @@ func main() {
 	reconciler.providerEndpoint = *providerEndpoint
 	reconciler.tenantDBPrefix = resolvedDBPrefix
 	if err := reconciler.reconcile(ctx); err != nil {
-		log.Printf("WARN: initial tenant reconciliation had failures; continuing with tenants that started: %v", err)
+		slog.Warn("initial tenant reconciliation had failures; continuing with tenants that started",
+			"step", "reconcile",
+			"status", "degraded",
+			"error", observability.ScrubErrorString(err),
+		)
 	}
 	go reconciler.loop(*tenantReconcileInterval)
 
@@ -232,9 +276,9 @@ func main() {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	<-sig
-	log.Println("Shutting down...")
+	slog.Info("shutting down ZATCA daemon", "step", "shutdown", "status", "started")
 	reconciler.stop()
-	log.Println("ZATCA daemon shutdown complete")
+	slog.Info("ZATCA daemon shutdown complete", "step", "shutdown", "status", "ok")
 }
 
 // basicAuth wraps an http.Handler with HTTP Basic Authentication.

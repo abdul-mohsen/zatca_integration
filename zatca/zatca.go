@@ -1,17 +1,22 @@
 package zatca
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
-	"log"
+	"log/slog"
 	"strings"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 
 	"github.com/zatca-go/zatca/client"
 	"github.com/zatca-go/zatca/config"
 	zcrypto "github.com/zatca-go/zatca/crypto"
 	"github.com/zatca-go/zatca/invoice"
 	"github.com/zatca-go/zatca/models"
+	"github.com/zatca-go/zatca/observability"
 	"github.com/zatca-go/zatca/sdk"
 )
 
@@ -61,17 +66,47 @@ type OnboardResult struct {
 // 3. Submit 6 compliance invoices (standard + simplified × invoice/credit/debit)
 // 4. Request Production CSID from ZATCA
 func (s *Service) Onboard() (*OnboardResult, error) {
-	log.Printf("Onboard: env=%s baseURL=%s otp=%s", s.Config.Env, s.Config.BaseURL(), maskOTP(s.Config.OTP))
+	return s.OnboardContext(context.Background())
+}
+
+// OnboardContext performs the complete ZATCA onboarding flow using ctx for
+// tracing and structured log correlation.
+func (s *Service) OnboardContext(ctx context.Context) (*OnboardResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	slog.InfoContext(ctx, "starting ZATCA onboard flow",
+		"step", "onboard",
+		"status", "started",
+		"env", string(s.Config.Env),
+		"base_url", observability.ScrubURL(s.Config.BaseURL()),
+	)
 
 	// Step 1: Generate CSR
-	log.Printf("Onboard step 1/4: generating CSR (CommonName=%s OrgUnit=%s)", s.Config.CSR.CommonName, s.Config.CSR.OrgUnit)
+	csrCtx, csrSpan := observability.Tracer().Start(ctx, "zatca.onboard.csr_generate")
+	slog.InfoContext(csrCtx, "generating CSR",
+		"step", "csr_generate",
+		"status", "started",
+		"common_name", s.Config.CSR.CommonName,
+		"org_unit", s.Config.CSR.OrgUnit,
+	)
 	csrResult, err := s.SDK.GenerateCSR(s.Config.CSR)
 	if err != nil {
+		scrubbed := observability.ScrubError(err)
+		csrSpan.RecordError(scrubbed)
+		csrSpan.SetStatus(codes.Error, scrubbed.Error())
+		csrSpan.End()
 		return nil, fmt.Errorf("step 1 (CSR): %w", err)
 	}
-	log.Printf("Onboard step 1/4: OK — CSR len=%d, private key len=%d", len(csrResult.CSR), len(csrResult.PrivateKey))
+	csrSpan.SetStatus(codes.Ok, "")
+	csrSpan.End()
+	slog.InfoContext(ctx, "CSR generated",
+		"step", "csr_generate",
+		"status", "ok",
+		"csr_len", len(csrResult.CSR),
+	)
 
-	res, err := s.OnboardWithCSR(csrResult.CSR, csrResult.PrivateKey)
+	res, err := s.OnboardWithCSRContext(ctx, csrResult.CSR, csrResult.PrivateKey)
 	if err != nil {
 		return nil, err
 	}
@@ -91,19 +126,45 @@ func (s *Service) Onboard() (*OnboardResult, error) {
 // The CSR + private key are NOT included in the returned OnboardResult
 // so the caller is expected to know them already.
 func (s *Service) OnboardWithCSR(csrPEM, privateKeyPEM string) (*OnboardResult, error) {
+	return s.OnboardWithCSRContext(context.Background(), csrPEM, privateKeyPEM)
+}
+
+// OnboardWithCSRContext runs steps 2-4 of onboarding using ctx for child spans
+// and outbound ZATCA HTTP trace propagation.
+func (s *Service) OnboardWithCSRContext(ctx context.Context, csrPEM, privateKeyPEM string) (*OnboardResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	result := &OnboardResult{}
 
 	// Inject the private key into the SDK so subsequent Docker commands can sign.
 	s.SDK.SetCredentials(privateKeyPEM, "")
 
 	// Step 2: Request Compliance CSID
+	compCtx, compSpan := observability.Tracer().Start(ctx, "zatca.onboard.compliance_csid")
 	csrBase64 := pemToBase64(csrPEM)
-	log.Printf("Onboard step 2/4: requesting compliance CSID (URL=%s/compliance)", s.Config.BaseURL())
-	compResp, err := s.Client.ComplianceCSID(csrBase64)
+	slog.InfoContext(compCtx, "requesting compliance CSID",
+		"step", "compliance_csid",
+		"status", "started",
+		"env", string(s.Config.Env),
+	)
+	compResp, err := s.Client.ComplianceCSIDContext(compCtx, csrBase64)
 	if err != nil {
+		scrubbed := observability.ScrubErrorWithValues(err, s.Config.OTP, privateKeyPEM)
+		compSpan.RecordError(scrubbed)
+		compSpan.SetStatus(codes.Error, scrubbed.Error())
+		compSpan.End()
 		return nil, fmt.Errorf("step 2 (compliance CSID): %w", err)
 	}
-	log.Printf("Onboard step 2/4: OK — requestID=%s cert_len=%d", compResp.RequestID.String(), len(compResp.BinarySecurityToken))
+	compSpan.SetAttributes(attribute.String("zatca.compliance_request_id", compResp.RequestID.String()))
+	compSpan.SetStatus(codes.Ok, "")
+	compSpan.End()
+	slog.InfoContext(ctx, "compliance CSID received",
+		"step", "compliance_csid",
+		"status", "ok",
+		"request_id_zatca", compResp.RequestID.String(),
+		"cert_len", len(compResp.BinarySecurityToken),
+	)
 	result.ComplianceCert = compResp.BinarySecurityToken
 	result.ComplianceSecret = compResp.Secret
 	result.ComplianceRequestID = compResp.RequestID.String()
@@ -137,24 +198,58 @@ func (s *Service) OnboardWithCSR(csrPEM, privateKeyPEM string) (*OnboardResult, 
 		return nil, fmt.Errorf("step 2: base64-decode binarySecurityToken (len=%d): %w", len(compResp.BinarySecurityToken), err)
 	}
 	certPEM := string(decodedCert)
-	log.Printf("Onboard step 2/4: cert decoded (token_len=%d → cert_len=%d, first16=%q)",
-		len(compResp.BinarySecurityToken), len(certPEM), safePrefix(certPEM, 16))
+	slog.DebugContext(ctx, "decoded compliance certificate",
+		"step", "compliance_csid",
+		"encoded_cert_len", len(compResp.BinarySecurityToken),
+		"cert_len", len(certPEM),
+	)
 	s.SDK.SetCredentials(privateKeyPEM, certPEM)
 
 	// Step 3: Submit 6 compliance invoices
-	log.Printf("Onboard step 3/4: submitting 6 compliance invoices")
-	if err := s.submitComplianceInvoices(privateKeyPEM, compResp.BinarySecurityToken); err != nil {
+	invCtx, invSpan := observability.Tracer().Start(ctx, "zatca.onboard.compliance_invoices")
+	slog.InfoContext(invCtx, "submitting compliance invoices",
+		"step", "compliance_invoices",
+		"status", "started",
+		"count", 6,
+	)
+	if err := s.submitComplianceInvoicesContext(invCtx, privateKeyPEM, compResp.BinarySecurityToken); err != nil {
+		scrubbed := observability.ScrubErrorWithValues(err, s.Config.OTP, privateKeyPEM, compResp.Secret)
+		invSpan.RecordError(scrubbed)
+		invSpan.SetStatus(codes.Error, scrubbed.Error())
+		invSpan.End()
 		return nil, fmt.Errorf("step 3 (compliance invoices): %w", err)
 	}
-	log.Printf("Onboard step 3/4: OK — all 6 compliance invoices passed")
+	invSpan.SetStatus(codes.Ok, "")
+	invSpan.End()
+	slog.InfoContext(ctx, "all compliance invoices passed",
+		"step", "compliance_invoices",
+		"status", "ok",
+		"count", 6,
+	)
 
 	// Step 4: Request Production CSID
-	log.Printf("Onboard step 4/4: requesting production CSID (requestID=%s)", compResp.RequestID.String())
-	prodResp, err := s.Client.ProductionCSID(compResp.RequestID.String())
+	prodCtx, prodSpan := observability.Tracer().Start(ctx, "zatca.onboard.production_csid")
+	slog.InfoContext(prodCtx, "requesting production CSID",
+		"step", "production_csid",
+		"status", "started",
+		"request_id_zatca", compResp.RequestID.String(),
+	)
+	prodResp, err := s.Client.ProductionCSIDContext(prodCtx, compResp.RequestID.String())
 	if err != nil {
+		scrubbed := observability.ScrubErrorWithValues(err, s.Config.OTP, privateKeyPEM, compResp.Secret)
+		prodSpan.RecordError(scrubbed)
+		prodSpan.SetStatus(codes.Error, scrubbed.Error())
+		prodSpan.End()
 		return nil, fmt.Errorf("step 4 (production CSID): %w", err)
 	}
-	log.Printf("Onboard step 4/4: OK — production cert received (len=%d)", len(prodResp.BinarySecurityToken))
+	prodSpan.SetAttributes(attribute.String("zatca.production_request_id", prodResp.RequestID.String()))
+	prodSpan.SetStatus(codes.Ok, "")
+	prodSpan.End()
+	slog.InfoContext(ctx, "production CSID received",
+		"step", "production_csid",
+		"status", "ok",
+		"cert_len", len(prodResp.BinarySecurityToken),
+	)
 	result.ProductionCert = prodResp.BinarySecurityToken
 	result.ProductionSecret = prodResp.Secret
 	result.ProductionRequestID = prodResp.RequestID.String()
@@ -166,8 +261,8 @@ func (s *Service) OnboardWithCSR(csrPEM, privateKeyPEM string) (*OnboardResult, 
 	return result, nil
 }
 
-// submitComplianceInvoices submits the 6 required compliance invoices.
-func (s *Service) submitComplianceInvoices(privateKeyPEM, certBase64 string) error {
+// submitComplianceInvoicesContext submits the 6 required compliance invoices.
+func (s *Service) submitComplianceInvoicesContext(ctx context.Context, privateKeyPEM, certBase64 string) error {
 	// Parse credentials for signing
 	privKey, err := zcrypto.ParsePrivateKey([]byte(privateKeyPEM))
 	if err != nil {
@@ -196,14 +291,23 @@ func (s *Service) submitComplianceInvoices(privateKeyPEM, certBase64 string) err
 	icv := 1
 
 	for i, t := range types {
-		log.Printf("  Compliance invoice %d/6: %s", i+1, t.name)
+		slog.DebugContext(ctx, "submitting compliance invoice",
+			"step", "compliance_invoice",
+			"index", i+1,
+			"invoice_type", t.name,
+		)
 		inv := s.buildComplianceInvoice(t.typeCode, t.subType, icv, pih)
 
-		signResult, err := s.signAndSubmitCompliance(inv, privKey, cert)
+		signResult, err := s.signAndSubmitComplianceContext(ctx, inv, privKey, cert)
 		if err != nil {
 			return fmt.Errorf("%s: %w", t.name, err)
 		}
-		log.Printf("  Compliance invoice %d/6: %s — OK", i+1, t.name)
+		slog.DebugContext(ctx, "compliance invoice passed",
+			"step", "compliance_invoice",
+			"status", "ok",
+			"index", i+1,
+			"invoice_type", t.name,
+		)
 		pih = signResult.InvoiceHash
 		icv++
 	}
@@ -276,21 +380,27 @@ func (s *Service) buildComplianceInvoice(typeCode invoice.TypeCode, subType invo
 	return inv
 }
 
-// signAndSubmitCompliance signs an invoice and submits it for compliance check.
-func (s *Service) signAndSubmitCompliance(inv *invoice.Invoice, privKey interface{}, cert *zcrypto.CertInfo) (*zcrypto.SignResult, error) {
+// signAndSubmitComplianceContext signs an invoice and submits it for compliance check.
+func (s *Service) signAndSubmitComplianceContext(ctx context.Context, inv *invoice.Invoice, privKey interface{}, cert *zcrypto.CertInfo) (*zcrypto.SignResult, error) {
 	// Generate XML
 	xmlStr, err := inv.ToXML()
 	if err != nil {
 		return nil, fmt.Errorf("generate XML: %w", err)
 	}
-	log.Printf("    XML generated (len=%d), signing via SDK...", len(xmlStr))
+	slog.DebugContext(ctx, "signing compliance invoice via SDK",
+		"step", "compliance_invoice",
+		"xml_len", len(xmlStr),
+	)
 
 	// Sign using SDK Docker (most reliable for compliance)
 	signedXML, hash, err := s.SDK.SignInvoice(xmlStr)
 	if err != nil {
 		return nil, fmt.Errorf("sign invoice: %w", err)
 	}
-	log.Printf("    Signed OK (len=%d, hash=%s...)", len(signedXML), hash[:min(16, len(hash))])
+	slog.DebugContext(ctx, "signed compliance invoice",
+		"step", "compliance_invoice",
+		"signed_xml_len", len(signedXML),
+	)
 
 	// Submit for compliance check
 	invoiceB64 := base64.StdEncoding.EncodeToString([]byte(signedXML))
@@ -300,7 +410,7 @@ func (s *Service) signAndSubmitCompliance(inv *invoice.Invoice, privKey interfac
 		Invoice:     invoiceB64,
 	}
 
-	resp, err := s.Client.ComplianceCheck(req)
+	resp, err := s.Client.ComplianceCheckContext(ctx, req)
 	if err != nil {
 		return nil, fmt.Errorf("compliance check: %w", err)
 	}
@@ -539,28 +649,4 @@ func (s *Service) ClearInvoiceNative(inv *invoice.Invoice, privateKeyPEM, certBa
 // pemToBase64 base64-encodes the entire PEM content, as required by ZATCA API.
 func pemToBase64(pemStr string) string {
 	return base64.StdEncoding.EncodeToString([]byte(strings.TrimSpace(pemStr)))
-}
-
-// maskOTP shows first 2 and last 2 chars, masking the rest.
-func maskOTP(s string) string {
-	if len(s) <= 4 {
-		return s
-	}
-	return s[:2] + "****" + s[len(s)-2:]
-}
-
-// safePrefix returns the first n bytes of s, or s itself if shorter.
-// Used for safe diagnostic logging of cert/key bodies.
-func safePrefix(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n]
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }

@@ -6,15 +6,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/zatca-go/zatca/config"
+	"github.com/zatca-go/zatca/observability"
 	"github.com/zatca-go/zatca/processor"
 	"github.com/zatca-go/zatca/queue"
 	"github.com/zatca-go/zatca/secutil"
@@ -335,7 +339,13 @@ func (r *daemonReconciler) addTenant(t tenant.Tenant) error {
 	}
 	if r.adminDSN != "" {
 		if adminDB, adminErr := tenant.OpenDB(t, r.adminDSN); adminErr != nil {
-			log.Printf("WARN: admin DB for tenant %s failed; onboarding uses runtime user: %v", t.Name, adminErr)
+			slog.Warn("admin DB for tenant failed; onboarding uses runtime user",
+				"step", "reconcile_tenant",
+				"status", "degraded",
+				"tenant_id", t.TenantKey,
+				"db_name", t.DBName,
+				"error", observability.ScrubErrorString(adminErr),
+			)
 		} else {
 			tc.adminDB = adminDB
 		}
@@ -344,6 +354,7 @@ func (r *daemonReconciler) addTenant(t tenant.Tenant) error {
 	r.mu.Lock()
 	r.tenants[t.DBName] = tc
 	r.caches[t.DBName] = make(map[int64]*branchEntry)
+	observability.SetActiveTenantWorkers(len(r.tenants))
 	r.mu.Unlock()
 
 	onboardSub, err := subscribeOnboardResponder(r.nc, r.js, tc, r.getService, r.wg)
@@ -361,7 +372,12 @@ func (r *daemonReconciler) addTenant(t tenant.Tenant) error {
 	r.subs["onboard:"+t.DBName] = onboardSub
 	r.subs["reconcile:"+t.TenantKey] = reconcileSub
 	r.mu.Unlock()
-	log.Printf("Tenant %s (%s) ready", t.Name, t.DBName)
+	slog.Info("tenant ready",
+		"step", "reconcile_tenant",
+		"status", "ready",
+		"tenant_id", t.TenantKey,
+		"db_name", t.DBName,
+	)
 	return nil
 }
 
@@ -376,6 +392,7 @@ func (r *daemonReconciler) removeTenant(dbName string) {
 	delete(r.tenants, dbName)
 	delete(r.caches, dbName)
 	delete(r.tenantReadiness, dbName)
+	observability.SetActiveTenantWorkers(len(r.tenants))
 	var workers []workerHandle
 	prefix := dbName + ":"
 	for key, worker := range r.workers {
@@ -412,12 +429,17 @@ func (r *daemonReconciler) removeTenant(dbName string) {
 		if tc.adminDB != nil {
 			_ = tc.adminDB.Close()
 		}
-		log.Printf("Tenant %s removed from reconciliation", dbName)
+		slog.Info("tenant removed from reconciliation",
+			"step", "reconcile_tenant",
+			"status", "removed",
+			"tenant_id", tc.tenant.TenantKey,
+			"db_name", dbName,
+		)
 	}
 }
 
 func (r *daemonReconciler) reconcileBranches(ctx context.Context, tc *tenantCtx) error {
-	branches, err := processor.QueryActiveBranches(tc.db)
+	branches, err := processor.QueryActiveBranchesContext(ctx, tc.db)
 	if err != nil {
 		r.recordBranchDiscovery(tc.tenant, err)
 		return fmt.Errorf("query active branches: %w", err)
@@ -455,10 +477,14 @@ func (r *daemonReconciler) reconcileBranches(ctx context.Context, tc *tenantCtx)
 		<-worker.done
 	}
 	if len(branches) == 0 {
-		log.Printf("NOTE: no active branches in %s", tc.tenant.Name)
+		slog.Info("no active branches for tenant",
+			"step", "reconcile_branches",
+			"status", "empty",
+			"tenant_id", tc.tenant.TenantKey,
+			"db_name", tc.tenant.DBName,
+		)
 	}
 	r.recordBranchDiscovery(tc.tenant, nil)
-	_ = ctx
 	return nil
 }
 
@@ -477,13 +503,12 @@ func (r *daemonReconciler) startBranch(tc *tenantCtx, dbName string, branchID in
 	done := make(chan struct{})
 	r.workers[key] = workerHandle{cancel: cancel, done: done}
 	r.mu.Unlock()
-	activeMu.Lock()
-	activeBranches[key] = true
-	activeMu.Unlock()
+	setBranchActive(dbName, branchID)
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
 		defer close(done)
+		defer unmarkBranchActive(dbName, branchID)
 		runWorkerContext(workerCtx, r.js, tc, r.getService, dbName, branchID)
 	}()
 }
@@ -508,7 +533,11 @@ func (r *daemonReconciler) loop(interval time.Duration) {
 			return
 		case <-ticker.C:
 			if err := r.reconcile(r.ctx); err != nil {
-				log.Printf("WARN: tenant reconciliation failed: %v", err)
+				slog.Warn("tenant reconciliation failed",
+					"step", "reconcile",
+					"status", "error",
+					"error", observability.ScrubErrorString(err),
+				)
 			}
 		}
 	}
@@ -785,23 +814,84 @@ func subscribeReconcileResponder(
 	handle func(context.Context, *tenantCtx, queue.ReconcileRequest) queue.ReconcileReply,
 ) (*nats.Subscription, error) {
 	return nc.QueueSubscribe(queue.ReconcileSubject(tc.tenant.TenantKey), "zatca-reconcilers", func(m *nats.Msg) {
+		start := time.Now()
+		reqCtx, natsMeta := observability.ExtractNATSContext(context.Background(), m.Header)
+		tenantID := tc.tenant.TenantKey
+		if tenantID == "" {
+			tenantID = natsMeta.TenantID
+		}
+		reqCtx = observability.WithCorrelation(reqCtx, observability.Correlation{
+			TenantID:  tenantID,
+			DBName:    tc.tenant.DBName,
+			RequestID: natsMeta.RequestID,
+			UserID:    natsMeta.UserID,
+		})
+		spanAttrs := []attribute.KeyValue{
+			attribute.String("tenant.id", tenantID),
+			attribute.String("db.name", tc.tenant.DBName),
+			attribute.String("messaging.system", "nats"),
+			attribute.String("messaging.destination.name", m.Subject),
+		}
+		if natsMeta.RequestID != "" {
+			spanAttrs = append(spanAttrs, attribute.String("request.id", natsMeta.RequestID))
+		}
+		if natsMeta.UserID != "" {
+			spanAttrs = append(spanAttrs, attribute.String("enduser.id", natsMeta.UserID))
+		}
+		reqCtx, span := observability.Tracer().Start(
+			reqCtx,
+			"zatca.bill.reconcile",
+			trace.WithSpanKind(trace.SpanKindConsumer),
+			trace.WithAttributes(spanAttrs...),
+		)
+		defer span.End()
+
 		req, err := queue.DecodeReconcileRequest(m.Data)
-		if err == nil && req.TenantKey != tc.tenant.TenantKey {
-			err = errors.New("the request subject and tenant key do not match")
+		if err == nil {
+			reqCtx = observability.WithCorrelation(reqCtx, observability.Correlation{
+				BranchID: req.BranchID,
+				BillID:   req.BillID,
+			})
+			span.SetAttributes(
+				attribute.Int64("branch.id", req.BranchID),
+				attribute.Int64("erp.bill_id", req.BillID),
+			)
+			if req.TenantKey != tc.tenant.TenantKey {
+				err = errors.New("the request subject and tenant key do not match")
+			}
 		}
 		var reply queue.ReconcileReply
 		if err != nil {
-			reply.Error = err.Error()
+			scrubbed := observability.ScrubError(err)
+			span.RecordError(scrubbed)
+			span.SetStatus(codes.Error, scrubbed.Error())
+			reply.Error = scrubbed.Error()
 		} else {
-			reply = handle(context.Background(), tc, req)
+			reply = handle(reqCtx, tc, req)
+			if reply.Error != "" {
+				reply.Error = observability.ScrubString(reply.Error)
+				span.SetStatus(codes.Error, reply.Error)
+			} else {
+				span.SetStatus(codes.Ok, "")
+			}
 		}
 		data, marshalErr := json.Marshal(reply)
 		if marshalErr != nil {
-			log.Printf("ERROR: encode reconciliation reply: %v", marshalErr)
+			slog.ErrorContext(reqCtx, "failed to encode reconciliation reply",
+				"step", "reconcile_reply",
+				"status", "error",
+				"duration_ms", time.Since(start).Milliseconds(),
+				"error", observability.ScrubErrorString(marshalErr),
+			)
 			return
 		}
 		if err := m.Respond(data); err != nil {
-			log.Printf("ERROR: reply to reconciliation request: %v", err)
+			slog.ErrorContext(reqCtx, "failed to reply to reconciliation request",
+				"step", "reconcile_reply",
+				"status", "error",
+				"duration_ms", time.Since(start).Milliseconds(),
+				"error", observability.ScrubErrorString(err),
+			)
 		}
 	})
 }

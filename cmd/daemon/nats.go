@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -19,15 +21,21 @@ import (
 	"github.com/nats-io/nats.go"
 
 	"github.com/zatca-go/zatca/config"
+	"github.com/zatca-go/zatca/observability"
 	"github.com/zatca-go/zatca/queue"
 )
 
 type natsRuntime struct {
-	conn   *nats.Conn
-	server *server.Server
+	conn          *nats.Conn
+	server        *server.Server
+	monitorServer *http.Server
 }
 
 func openNATS(cfg config.NATSConfig, monitorPassword string, readiness func(context.Context) daemonReadinessReport) (*natsRuntime, error) {
+	return openNATSWithMetrics(cfg, monitorPassword, os.Getenv("METRICS_TOKEN"), readiness)
+}
+
+func openNATSWithMetrics(cfg config.NATSConfig, monitorPassword, metricsToken string, readiness func(context.Context) daemonReadinessReport) (*natsRuntime, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -41,7 +49,15 @@ func openNATS(cfg config.NATSConfig, monitorPassword string, readiness func(cont
 		if err != nil {
 			return nil, fmt.Errorf("connect to external NATS: %w", err)
 		}
-		return &natsRuntime{conn: conn}, nil
+		var monitorServer *http.Server
+		if cfg.MonitorPort > 0 {
+			if monitorPassword == "" && strings.TrimSpace(metricsToken) == "" {
+				conn.Close()
+				return nil, fmt.Errorf("monitor password or METRICS_TOKEN is required when monitoring is enabled")
+			}
+			monitorServer = startMonitorServer(cfg, newMonitorMux(readiness, http.NotFoundHandler(), monitorPassword, metricsToken, observability.MetricsHandler()))
+		}
+		return &natsRuntime{conn: conn, monitorServer: monitorServer}, nil
 	}
 
 	opts := &server.Options{
@@ -63,6 +79,7 @@ func openNATS(cfg config.NATSConfig, monitorPassword string, readiness func(cont
 		opts.TLSCert = cfg.TLSCertFile
 		opts.TLSKey = cfg.TLSKeyFile
 	}
+	var monitorServer *http.Server
 	if cfg.MonitorPort > 0 {
 		if monitorPassword == "" {
 			return nil, fmt.Errorf("monitor password is required when NATS monitoring is enabled")
@@ -72,31 +89,18 @@ func openNATS(cfg config.NATSConfig, monitorPassword string, readiness func(cont
 		opts.HTTPPort = internalPort
 		target, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", internalPort))
 		proxy := httputil.NewSingleHostReverseProxy(target)
-		mux := http.NewServeMux()
-		mux.Handle("/", basicAuth(daemonMonitorHandler(readiness, proxy), monitorPassword))
-		monitorServer := &http.Server{
-			Addr:    net.JoinHostPort(monitorListenHost(cfg), strconv.Itoa(cfg.MonitorPort)),
-			Handler: mux,
-		}
-		go func() {
-			var err error
-			if strings.TrimSpace(cfg.MonitorTLSCertFile) != "" {
-				err = monitorServer.ListenAndServeTLS(cfg.MonitorTLSCertFile, cfg.MonitorTLSKeyFile)
-			} else {
-				err = monitorServer.ListenAndServe()
-			}
-			if err != nil && err != http.ErrServerClosed {
-				fmt.Printf("WARN: NATS monitoring server: %v\n", err)
-			}
-		}()
+		mux := newMonitorMux(readiness, proxy, monitorPassword, metricsToken, observability.MetricsHandler())
+		monitorServer = startMonitorServer(cfg, mux)
 	}
 	ns, err := server.NewServer(opts)
 	if err != nil {
+		shutdownHTTPServer(monitorServer)
 		return nil, fmt.Errorf("create embedded NATS: %w", err)
 	}
 	go ns.Start()
 	if !ns.ReadyForConnections(10 * time.Second) {
 		ns.Shutdown()
+		shutdownHTTPServer(monitorServer)
 		return nil, fmt.Errorf("embedded NATS was not ready")
 	}
 	clientURL := ns.ClientURL()
@@ -104,6 +108,7 @@ func openNATS(cfg config.NATSConfig, monitorPassword string, readiness func(cont
 		parsed, err := url.Parse(clientURL)
 		if err != nil {
 			ns.Shutdown()
+			shutdownHTTPServer(monitorServer)
 			return nil, fmt.Errorf("build embedded NATS TLS URL: %w", err)
 		}
 		parsed.Scheme = "tls"
@@ -112,14 +117,121 @@ func openNATS(cfg config.NATSConfig, monitorPassword string, readiness func(cont
 	connectOptions, err := natsConnectOptions(cfg, clientURL)
 	if err != nil {
 		ns.Shutdown()
+		shutdownHTTPServer(monitorServer)
 		return nil, err
 	}
 	conn, err := nats.Connect(clientURL, connectOptions...)
 	if err != nil {
 		ns.Shutdown()
+		shutdownHTTPServer(monitorServer)
 		return nil, fmt.Errorf("connect to embedded NATS: %w", err)
 	}
-	return &natsRuntime{conn: conn, server: ns}, nil
+	return &natsRuntime{conn: conn, server: ns, monitorServer: monitorServer}, nil
+}
+
+func startMonitorServer(cfg config.NATSConfig, handler http.Handler) *http.Server {
+	monitorServer := &http.Server{
+		Addr:              net.JoinHostPort(monitorListenHost(cfg), strconv.Itoa(cfg.MonitorPort)),
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	go func() {
+		var err error
+		if strings.TrimSpace(cfg.MonitorTLSCertFile) != "" {
+			err = monitorServer.ListenAndServeTLS(cfg.MonitorTLSCertFile, cfg.MonitorTLSKeyFile)
+		} else {
+			err = monitorServer.ListenAndServe()
+		}
+		if err != nil && err != http.ErrServerClosed {
+			slog.Warn("NATS monitoring server stopped with error",
+				"step", "monitor_server",
+				"status", "error",
+				"error", observability.ScrubErrorString(err),
+			)
+		}
+	}()
+	return monitorServer
+}
+
+func shutdownHTTPServer(srv *http.Server) {
+	if srv == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		_ = srv.Close()
+	}
+}
+
+func newMonitorMux(
+	readiness func(context.Context) daemonReadinessReport,
+	next http.Handler,
+	monitorPassword string,
+	metricsToken string,
+	metricsHandler http.Handler,
+) http.Handler {
+	if next == nil {
+		next = http.NotFoundHandler()
+	}
+	if metricsHandler == nil {
+		metricsHandler = observability.MetricsHandler()
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", metricsAuth(metricsHandler, metricsToken, monitorPassword))
+	if monitorPassword != "" {
+		mux.Handle("/", basicAuth(daemonMonitorHandler(readiness, next), monitorPassword))
+	} else {
+		mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		}))
+	}
+	return mux
+}
+
+// metricsAuth protects GET/HEAD /metrics with constant-time Bearer METRICS_TOKEN
+// authentication when configured, falling back to constant-time Basic Auth with
+// monitorPassword otherwise, and failing closed if neither is configured.
+func metricsAuth(next http.Handler, metricsToken, monitorPassword string) http.Handler {
+	token := strings.TrimSpace(metricsToken)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if token != "" {
+			auth := r.Header.Get("Authorization")
+			const bearerPrefix = "Bearer "
+			if len(auth) > len(bearerPrefix) && strings.EqualFold(auth[:len(bearerPrefix)], bearerPrefix) {
+				given := auth[len(bearerPrefix):]
+				if subtle.ConstantTimeCompare([]byte(given), []byte(token)) == 1 {
+					if r.Method != http.MethodGet && r.Method != http.MethodHead {
+						http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+						return
+					}
+					next.ServeHTTP(w, r)
+					return
+				}
+			}
+			w.Header().Set("WWW-Authenticate", `Bearer realm="ZATCA Metrics"`)
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if monitorPassword != "" {
+			_, pass, ok := r.BasicAuth()
+			if ok && subtle.ConstantTimeCompare([]byte(pass), []byte(monitorPassword)) == 1 {
+				if r.Method != http.MethodGet && r.Method != http.MethodHead {
+					http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+					return
+				}
+				next.ServeHTTP(w, r)
+				return
+			}
+			w.Header().Set("WWW-Authenticate", `Basic realm="NATS Monitoring"`)
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+	})
 }
 
 func daemonMonitorHandler(readiness func(context.Context) daemonReadinessReport, next http.Handler) http.Handler {
@@ -213,6 +325,7 @@ func (r *natsRuntime) close() {
 	if r == nil {
 		return
 	}
+	shutdownHTTPServer(r.monitorServer)
 	if r.conn != nil {
 		_ = r.conn.Drain()
 		r.conn.Close()

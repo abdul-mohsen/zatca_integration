@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"time"
@@ -72,8 +73,16 @@ type BillRow struct {
 
 // LoadProducts loads products for a given bill from the bill_product table.
 func LoadProducts(db *sql.DB, billID int64) ([]ProductRow, error) {
+	return LoadProductsContext(context.Background(), db, billID)
+}
+
+// LoadProductsContext loads products for a given bill using ctx.
+func LoadProductsContext(ctx context.Context, db *sql.DB, billID int64) ([]ProductRow, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	q := `SELECT p.product_id, p.name, p.price, p.quantity, p.vat, p.discount, p.total_before_vat, p.vat_total, p.total_including_vat FROM bill_product p WHERE p.bill_id = ? ORDER BY p.id`
-	rows, err := db.Query(q, billID)
+	rows, err := db.QueryContext(ctx, q, billID)
 	if err != nil {
 		return nil, err
 	}
