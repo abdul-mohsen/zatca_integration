@@ -397,6 +397,10 @@ var sendAlertEmail = sendAlert
 // trace propagation and redaction without a live MySQL/SDK runtime.
 var runOnboardBranch = processor.OnboardBranchContext
 
+// markOnboardStarted synchronously marks a branch's onboard_state as "csr"
+// before acknowledging the NATS onboard request. Tests may replace it.
+var markOnboardStarted = processor.MarkOnboardStartedContext
+
 func alert(tc *tenantCtx, what string, err error) {
 	if tc.tenant.AlertEmail != "" {
 		sendAlertEmail(tc.tenant.AlertEmail, what, tc.tenant.DBName, err)
@@ -446,6 +450,24 @@ func subscribeOnboardResponder(nc *nats.Conn, js nats.JetStreamContext, tc *tena
 				tc.onboardingWG.Add(1)
 			}
 			tc.onboardingStateMu.Unlock()
+		}
+		if err == nil {
+			db := tc.adminDB
+			if db == nil {
+				db = tc.db
+			}
+			if db != nil {
+				prepCtx, cancel := context.WithTimeout(reqCtx, 3*time.Second)
+				if markErr := markOnboardStarted(prepCtx, db, req.BranchID); markErr != nil {
+					slog.WarnContext(reqCtx, "failed to mark onboarding started before reply",
+						"step", "onboard_intake",
+						"onboard_state", processor.OnboardStateCSR,
+						"status", "warn",
+						"error", observability.ScrubErrorString(markErr),
+					)
+				}
+				cancel()
+			}
 		}
 		replyOnboard(reqCtx, m, err)
 		if err != nil {
