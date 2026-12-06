@@ -857,7 +857,8 @@ func verificationOnboardingSQLProbes() []verificationSQLProbe {
 				COALESCE(bz.street, ''), COALESCE(bz.building, ''), COALESCE(bz.district, ''),
 				COALESCE(bz.postal_code, ''), COALESCE(bz.zatca_csr, ''),
 				COALESCE(bz.zatca_private_key, ''), COALESCE(bz.csr_tin, ''),
-				COALESCE(bz.csr_computer_number, ''), COALESCE(bz.zatca_compliance_certificate, '')
+				COALESCE(bz.csr_computer_number, ''), COALESCE(bz.zatca_compliance_certificate, ''),
+				COALESCE(bz.zatca_status, 3), COALESCE(bz.zatca_production_username, '')
 			FROM branches b
 			JOIN company c ON c.id = b.company_id
 			LEFT JOIN store s ON s.id = (
@@ -867,11 +868,29 @@ func verificationOnboardingSQLProbes() []verificationSQLProbe {
 			WHERE b.id = ?`,
 		},
 		{
+			ID: "onboarding.mark_started",
+			Statement: `UPDATE branch_zatca_config
+			SET onboard_state = 'csr', last_error = NULL
+			WHERE branch_id = ?
+			  AND zatca_status <> 1
+			  AND COALESCE(zatca_compliance_certificate, '') = ''
+			  AND COALESCE(zatca_production_username, '') = ''`,
+		},
+		{
+			ID: "onboarding.write_state",
+			Statement: `INSERT INTO branch_zatca_config (branch_id, onboard_state, last_error)
+			VALUES (?, ?, ?)
+			ON DUPLICATE KEY UPDATE
+				onboard_state = VALUES(onboard_state),
+				last_error = VALUES(last_error)`,
+		},
+		{
 			ID: "onboarding.write_csr",
 			Statement: `INSERT INTO branch_zatca_config
 				(branch_id, csr_org_identifier, csr_org_unit, csr_org_name, csr_country, csr_location,
-				 business_category, zatca_csr, zatca_private_key, csr_tin, csr_computer_number)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				 business_category, zatca_csr, zatca_private_key, csr_tin, csr_computer_number,
+				 onboard_state, last_error)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'compliance', NULL)
 			ON DUPLICATE KEY UPDATE
 				csr_org_identifier = VALUES(csr_org_identifier),
 				csr_org_unit = VALUES(csr_org_unit),
@@ -882,7 +901,9 @@ func verificationOnboardingSQLProbes() []verificationSQLProbe {
 				zatca_csr = VALUES(zatca_csr),
 				zatca_private_key = VALUES(zatca_private_key),
 				csr_tin = VALUES(csr_tin),
-				csr_computer_number = VALUES(csr_computer_number)`,
+				csr_computer_number = VALUES(csr_computer_number),
+				onboard_state = 'compliance',
+				last_error = NULL`,
 		},
 		{
 			ID: "onboarding.write_config",
@@ -891,8 +912,9 @@ func verificationOnboardingSQLProbes() []verificationSQLProbe {
 				 business_category, seller_vat, seller_crn, street, building, district, postal_code,
 				 zatca_csr, zatca_private_key, zatca_compliance_certificate, zatca_compliance_secret,
 				 zatca_compliance_request_id, zatca_production_username, zatca_production_password,
-				 zatca_production_request_id, zatca_registered_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
+				 zatca_production_request_id, zatca_status, onboard_state, last_error,
+				 zatca_registered_at, zatca_onboarded_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'done', NULL, NOW(), NOW())
 			ON DUPLICATE KEY UPDATE
 				csr_org_identifier = VALUES(csr_org_identifier),
 				csr_org_unit = VALUES(csr_org_unit),
@@ -914,7 +936,11 @@ func verificationOnboardingSQLProbes() []verificationSQLProbe {
 				zatca_production_username = VALUES(zatca_production_username),
 				zatca_production_password = VALUES(zatca_production_password),
 				zatca_production_request_id = VALUES(zatca_production_request_id),
-				zatca_registered_at = NOW()`,
+				zatca_status = 1,
+				onboard_state = 'done',
+				last_error = NULL,
+				zatca_registered_at = NOW(),
+				zatca_onboarded_at = NOW()`,
 		},
 	}
 }

@@ -25,7 +25,17 @@ type Service struct {
 	Config *config.Config
 	Client *client.Client
 	SDK    *sdk.SDK
+
+	// signComplianceInvoice overrides SDK.SignInvoice in unit tests.
+	signComplianceInvoice func(xmlContent string) (signedXML, hash string, err error)
 }
+
+// Onboarding step names passed to the progress callback of
+// OnboardWithCSRProgressContext.
+const (
+	OnboardStepCompliance = "compliance"
+	OnboardStepInvoices   = "invoices"
+)
 
 // New creates a new ZATCA service from configuration.
 func New(cfg *config.Config) *Service {
@@ -132,15 +142,29 @@ func (s *Service) OnboardWithCSR(csrPEM, privateKeyPEM string) (*OnboardResult, 
 // OnboardWithCSRContext runs steps 2-4 of onboarding using ctx for child spans
 // and outbound ZATCA HTTP trace propagation.
 func (s *Service) OnboardWithCSRContext(ctx context.Context, csrPEM, privateKeyPEM string) (*OnboardResult, error) {
+	return s.OnboardWithCSRProgressContext(ctx, csrPEM, privateKeyPEM, nil)
+}
+
+// OnboardWithCSRProgressContext runs steps 2-4 of onboarding using ctx for
+// child spans and outbound ZATCA HTTP trace propagation. If onStep is non-nil,
+// it is called with OnboardStepCompliance before requesting the Compliance CSID
+// and with OnboardStepInvoices after Compliance CSID succeeds (before submitting
+// compliance invoices and requesting Production CSID).
+func (s *Service) OnboardWithCSRProgressContext(ctx context.Context, csrPEM, privateKeyPEM string, onStep func(step string)) (*OnboardResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	result := &OnboardResult{}
 
 	// Inject the private key into the SDK so subsequent Docker commands can sign.
-	s.SDK.SetCredentials(privateKeyPEM, "")
+	if s.SDK != nil {
+		s.SDK.SetCredentials(privateKeyPEM, "")
+	}
 
 	// Step 2: Request Compliance CSID
+	if onStep != nil {
+		onStep(OnboardStepCompliance)
+	}
 	compCtx, compSpan := observability.Tracer().Start(ctx, "zatca.onboard.compliance_csid")
 	csrBase64 := pemToBase64(csrPEM)
 	slog.InfoContext(compCtx, "requesting compliance CSID",
@@ -203,9 +227,14 @@ func (s *Service) OnboardWithCSRContext(ctx context.Context, csrPEM, privateKeyP
 		"encoded_cert_len", len(compResp.BinarySecurityToken),
 		"cert_len", len(certPEM),
 	)
-	s.SDK.SetCredentials(privateKeyPEM, certPEM)
+	if s.SDK != nil {
+		s.SDK.SetCredentials(privateKeyPEM, certPEM)
+	}
 
 	// Step 3: Submit 6 compliance invoices
+	if onStep != nil {
+		onStep(OnboardStepInvoices)
+	}
 	invCtx, invSpan := observability.Tracer().Start(ctx, "zatca.onboard.compliance_invoices")
 	slog.InfoContext(invCtx, "submitting compliance invoices",
 		"step", "compliance_invoices",
@@ -393,7 +422,11 @@ func (s *Service) signAndSubmitComplianceContext(ctx context.Context, inv *invoi
 	)
 
 	// Sign using SDK Docker (most reliable for compliance)
-	signedXML, hash, err := s.SDK.SignInvoice(xmlStr)
+	signFn := s.SDK.SignInvoice
+	if s.signComplianceInvoice != nil {
+		signFn = s.signComplianceInvoice
+	}
+	signedXML, hash, err := signFn(xmlStr)
 	if err != nil {
 		return nil, fmt.Errorf("sign invoice: %w", err)
 	}

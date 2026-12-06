@@ -2,17 +2,22 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 
+	"github.com/zatca-go/zatca/config"
 	"github.com/zatca-go/zatca/queue"
+	"github.com/zatca-go/zatca/secutil"
 	"github.com/zatca-go/zatca/tenant"
 )
 
@@ -152,5 +157,152 @@ func TestAmbiguousAnswerAlertsOnceNamingTheBillAndIsAcknowledged(t *testing.T) {
 	}
 	if string(ack.Data) != "+ACK" {
 		t.Fatalf("reply = %q; want +ACK, so the delivery is not retried", ack.Data)
+	}
+}
+
+func TestSubscribeOnboardResponderMarksStartedBeforeReply(t *testing.T) {
+	origMark := markOnboardStarted
+	origRun := runOnboardBranch
+	origAlert := sendAlertEmail
+	t.Cleanup(func() {
+		markOnboardStarted = origMark
+		runOnboardBranch = origRun
+		sendAlertEmail = origAlert
+	})
+	sendAlertEmail = func(string, string, string, error) {}
+
+	adminDB := newVerificationOpaqueDB(t)
+	runtimeDB := newVerificationOpaqueDB(t)
+
+	var (
+		mu             sync.Mutex
+		events         []string
+		markDone       bool
+		gotDB          *sql.DB
+		gotBranchID    int64
+		hadDeadline    bool
+		markErrToThrow error
+		unblockRun     chan struct{}
+	)
+	markOnboardStarted = func(ctx context.Context, db *sql.DB, branchID int64) error {
+		mu.Lock()
+		events = append(events, "mark_started")
+		gotDB = db
+		gotBranchID = branchID
+		_, hadDeadline = ctx.Deadline()
+		err := markErrToThrow
+		markDone = true
+		mu.Unlock()
+		return err
+	}
+	runOnboardBranch = func(_ context.Context, _ *sql.DB, _ *config.Config, _ int64, _ string, _ *secutil.Key) error {
+		mu.Lock()
+		gate := unblockRun
+		mu.Unlock()
+		if gate != nil {
+			<-gate
+		}
+		mu.Lock()
+		events = append(events, "run_onboard")
+		mu.Unlock()
+		return nil
+	}
+
+	nc := startNATS(t)
+	tc := &tenantCtx{
+		tenant:  tenant.Tenant{TenantKey: "acme-0001", DBName: "tenant_acme"},
+		db:      runtimeDB,
+		adminDB: adminDB,
+		cfg:     &config.Config{Env: config.Sandbox},
+		startBranch: func(*tenantCtx, string, int64) {
+			// Avoid starting a JetStream worker in unit test.
+		},
+	}
+
+	var wg sync.WaitGroup
+	sub, err := subscribeOnboardResponder(nc, nil, tc, nil, &wg)
+	if err != nil {
+		t.Fatalf("subscribeOnboardResponder: %v", err)
+	}
+	t.Cleanup(func() { _ = sub.Unsubscribe() })
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	sendReq := func(branchID int64) (queue.OnboardReply, bool) {
+		payload, err := json.Marshal(queue.OnboardRequest{
+			DBName:    "tenant_acme",
+			TenantKey: "acme-0001",
+			BranchID:  branchID,
+			OTP:       "123456",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		replyMsg, err := nc.Request(queue.OnboardSubject("tenant_acme", branchID), payload, 5*time.Second)
+		if err != nil {
+			t.Fatalf("NATS request failed: %v", err)
+		}
+		mu.Lock()
+		doneBeforeReply := markDone
+		events = append(events, "reply_received")
+		mu.Unlock()
+		var reply queue.OnboardReply
+		if err := json.Unmarshal(replyMsg.Data, &reply); err != nil {
+			t.Fatalf("unmarshal reply: %v", err)
+		}
+		return reply, doneBeforeReply
+	}
+
+	// Case 1: mark_started succeeds synchronously before reply using adminDB and a bounded timeout.
+	gate1 := make(chan struct{})
+	unblockRun = gate1
+	reply, doneBeforeReply := sendReq(11)
+	if !doneBeforeReply {
+		close(gate1)
+		t.Fatal("markOnboardStarted had not completed before NATS reply returned")
+	}
+	close(gate1)
+	wg.Wait()
+	if !reply.Accepted {
+		t.Fatalf("reply = %+v; want Accepted=true", reply)
+	}
+	if gotDB != adminDB || gotBranchID != 11 || !hadDeadline {
+		t.Fatalf("markOnboardStarted got adminDB=%t branchID=%d deadline=%t; want true/11/true", gotDB == adminDB, gotBranchID, hadDeadline)
+	}
+	wantOrder := []string{"mark_started", "reply_received", "run_onboard"}
+	if !reflect.DeepEqual(events, wantOrder) {
+		t.Fatalf("event order = %v; want %v", events, wantOrder)
+	}
+
+	// Case 2: transient mark error logs a warning and still accepts + runs onboarding (and falls back to tc.db).
+	mu.Lock()
+	events = nil
+	markDone = false
+	gotDB = nil
+	unblockRun = nil
+	markErrToThrow = errors.New("transient DB timeout")
+	mu.Unlock()
+	tc.adminDB = nil
+
+	reply, doneBeforeReply = sendReq(12)
+	wg.Wait()
+	if !doneBeforeReply {
+		t.Fatal("markOnboardStarted did not run before reply on fallback DB")
+	}
+	if !reply.Accepted {
+		t.Fatalf("reply on transient mark error = %+v; want Accepted=true", reply)
+	}
+	if gotDB != runtimeDB || gotBranchID != 12 {
+		t.Fatalf("fallback DB check got runtimeDB=%t branchID=%d; want true/12", gotDB == runtimeDB, gotBranchID)
+	}
+	foundRun := false
+	for _, ev := range events {
+		if ev == "run_onboard" {
+			foundRun = true
+		}
+	}
+	if !foundRun {
+		t.Fatalf("onboarding goroutine did not run after transient mark error: events=%v", events)
 	}
 }

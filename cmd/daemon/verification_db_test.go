@@ -358,6 +358,118 @@ func TestVerificationReportDoesNotSerializeDatabaseErrorText(t *testing.T) {
 	}
 }
 
+func TestVerificationOnboardingSQLProbesCoverLifecycleColumns(t *testing.T) {
+	probes := verificationOnboardingSQLProbes()
+	byID := make(map[string]string, len(probes))
+	for _, p := range probes {
+		if !validVerificationCheckID(p.ID) {
+			t.Fatalf("probe ID %q is invalid", p.ID)
+		}
+		if _, dup := byID[p.ID]; dup {
+			t.Fatalf("duplicate onboarding probe ID %q", p.ID)
+		}
+		byID[p.ID] = p.Statement
+	}
+
+	readBranch, ok := byID["onboarding.read_branch"]
+	if !ok {
+		t.Fatal("missing onboarding.read_branch probe")
+	}
+	for _, want := range []string{
+		"COALESCE(bz.zatca_status, 3)",
+		"COALESCE(bz.zatca_production_username, '')",
+	} {
+		if !strings.Contains(readBranch, want) {
+			t.Errorf("onboarding.read_branch missing %q", want)
+		}
+	}
+
+	markStarted, ok := byID["onboarding.mark_started"]
+	if !ok {
+		t.Fatal("missing onboarding.mark_started probe")
+	}
+	for _, want := range []string{
+		"UPDATE branch_zatca_config",
+		"onboard_state = 'csr'",
+		"last_error = NULL",
+		"zatca_status <> 1",
+		"COALESCE(zatca_compliance_certificate, '') = ''",
+		"COALESCE(zatca_production_username, '') = ''",
+	} {
+		if !strings.Contains(markStarted, want) {
+			t.Errorf("onboarding.mark_started missing %q", want)
+		}
+	}
+	if got := strings.Count(markStarted, "?"); got != 1 {
+		t.Errorf("onboarding.mark_started placeholder count = %d; want 1", got)
+	}
+
+	writeState, ok := byID["onboarding.write_state"]
+	if !ok {
+		t.Fatal("missing onboarding.write_state probe")
+	}
+	for _, want := range []string{"branch_zatca_config", "onboard_state", "last_error", "ON DUPLICATE KEY UPDATE"} {
+		if !strings.Contains(writeState, want) {
+			t.Errorf("onboarding.write_state missing %q", want)
+		}
+	}
+	if got := strings.Count(writeState, "?"); got != 3 {
+		t.Errorf("onboarding.write_state placeholder count = %d; want 3", got)
+	}
+
+	writeCSR, ok := byID["onboarding.write_csr"]
+	if !ok {
+		t.Fatal("missing onboarding.write_csr probe")
+	}
+	for _, want := range []string{"onboard_state", "last_error", "'compliance'", "NULL"} {
+		if !strings.Contains(writeCSR, want) {
+			t.Errorf("onboarding.write_csr missing %q", want)
+		}
+	}
+
+	writeConfig, ok := byID["onboarding.write_config"]
+	if !ok {
+		t.Fatal("missing onboarding.write_config probe")
+	}
+	for _, want := range []string{
+		"zatca_status",
+		"onboard_state",
+		"last_error",
+		"zatca_registered_at",
+		"zatca_onboarded_at",
+		"1, 'done', NULL, NOW(), NOW()",
+		"zatca_status = 1",
+		"onboard_state = 'done'",
+		"last_error = NULL",
+		"zatca_registered_at = NOW()",
+		"zatca_onboarded_at = NOW()",
+	} {
+		if !strings.Contains(writeConfig, want) {
+			t.Errorf("onboarding.write_config missing %q", want)
+		}
+	}
+
+	readOnly := runtimeOnboardingReadProbes(probes)
+	if len(readOnly) != 1 || readOnly[0].ID != "runtime.onboarding.read_branch" {
+		t.Fatalf("runtimeOnboardingReadProbes() = %+v; want only runtime.onboarding.read_branch", readOnly)
+	}
+
+	// Execute all default onboarding probes through plain EXPLAIN.
+	explainState := &verificationExplainTestState{}
+	db := sql.OpenDB(verificationExplainTestConnector{state: explainState})
+	t.Cleanup(func() { _ = db.Close() })
+	ops := defaultVerificationDBOps()
+	checks := verifySQLProbes(context.Background(), db, verificationTestTenant(1, "tenant_one"), "onboarding", probes, ops)
+	for _, check := range checks {
+		if check.Status != verificationPass {
+			t.Fatalf("probe check %s failed: %+v", check.ID, check)
+		}
+	}
+	if len(explainState.queries) != len(probes) || len(explainState.execs) != 0 {
+		t.Fatalf("EXPLAIN executed queries=%d execs=%d; want %d/0", len(explainState.queries), len(explainState.execs), len(probes))
+	}
+}
+
 type verificationDBTestState struct {
 	tenants           []tenant.Tenant
 	masterError       error
